@@ -91,15 +91,40 @@ pub async fn create(pool: &Pool, by: &By, d: &Draft, parent: Option<i64>, units:
     }
     let no = format!("local{id}");
     let d = Draft { authors: decide(&tx, &d.authors, &AUTHOR_KINDS).await?, subjects: decide(&tx, &d.subjects, &SUBJECT_KINDS).await?, ..d.clone() };
-    let raw = d.to_marc(&no).to_bytes().map_err(|e| Invalid(e.to_string()))?;
+    insert(&tx, by, id, &no, &d.to_marc(&no), parent, units, "").await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+/// 收錄從外館抓來的書目。原館的控制號改記到 035，並去掉只對原館有意義的欄位
+pub async fn adopt(pool: &Pool, by: &By, from: &str, text: &str) -> Res<i64> {
+    let mut m = Marc::from_text(text).map_err(|e| Invalid(e.to_string()))?;
+    let theirs = m.control("001").unwrap_or_default().trim().to_string();
+    m.fields.retain(|f| !matches!(f.tag.as_str(), "001" | "003" | "005" | "852" | "859") && !f.tag.starts_with('9'));
+    let mut c = pool.get().await?;
+    let tx = c.transaction().await?;
+    let id: i64 = tx.query_one("SELECT nextval(pg_get_serial_sequence('record', 'id'))", &[]).await?.get(0);
+    let no = format!("local{id}");
+    m.fields.insert(0, crate::marc::Field { tag: "001".into(), ind: String::new(), subs: vec![('\0', no.clone())] });
+    if !theirs.is_empty() {
+        let at = m.fields.iter().position(|f| f.tag.as_str() > "035").unwrap_or(m.fields.len());
+        m.fields.insert(at, crate::marc::Field { tag: "035".into(), ind: "  ".into(), subs: vec![('a', format!("({from}){theirs}"))] });
+    }
+    insert(&tx, by, id, &no, &m, None, 0, &format!("；取自{from}")).await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn insert(tx: &Transaction<'_>, by: &By, id: i64, no: &str, m: &Marc, parent: Option<i64>, units: i64, note: &str) -> Res<()> {
+    let raw = m.to_bytes().map_err(|e| Invalid(e.to_string()))?;
     let s = Marc::parse(&raw).ok().and_then(|m| m.summary()).ok_or(Denied("題名不能只有標點符號"))?;
     tx.execute(
         "INSERT INTO record (id, kind, year, parent_id, unit_count, source, control_no, lang, title, creator, class_no, marc, edited) VALUES ($1, $2, $3, $4, $5, 'local', $6, $7, $8, $9, $10, $11, true)",
         &[&id, &(s.kind as i16), &s.year, &parent, &units, &no, &s.lang, &s.title, &s.creator, &s.class_no, &raw]).await?;
-    enqueue(&tx, id).await?;
-    auth::log(&tx, by, "record_add", &id.to_string(), &s.title).await?;
-    tx.commit().await?;
-    Ok(id)
+    enqueue(tx, id).await?;
+    auth::log(tx, by, "record_add", &id.to_string(), &format!("{}{note}", s.title)).await?;
+    Ok(())
 }
 
 #[derive(Default, Clone)]
@@ -200,7 +225,10 @@ pub async fn set_deleted(pool: &Pool, by: &By, id: i64, deleted: bool) -> Res<()
         return Ok(());
     }
     if deleted {
-        let q = tx.query_one("SELECT EXISTS (SELECT 1 FROM item WHERE record_id = $1 AND status <> 4), EXISTS (SELECT 1 FROM record WHERE parent_id = $1 AND NOT deleted)", &[&id]).await?;
+        let q = tx.query_one("SELECT EXISTS (SELECT 1 FROM item WHERE record_id = $1 AND status <> 4), EXISTS (SELECT 1 FROM record WHERE parent_id = $1 AND NOT deleted), EXISTS (SELECT 1 FROM hold WHERE record_id = $1)", &[&id]).await?;
+        if q.get(2) {
+            return Err(Denied("還有讀者預約，不能刪除"));
+        }
         if q.get(0) {
             return Err(Denied("還有未註銷的館藏，不能刪除書目"));
         }
@@ -299,6 +327,9 @@ pub async fn edit_item(pool: &Pool, by: &By, id: i64, i: &Item) -> Res<i64> {
     }
     if old.status == 4 && i.status != 4 && load(&tx, record, "FOR SHARE").await?.deleted {
         return Err(Denied("所屬書目已刪除，請先還原書目"));
+    }
+    if i.status != 0 {
+        crate::hold::release_item(&tx, id).await?;
     }
     let call = Some(i.call_no.trim()).filter(|s| !s.is_empty());
     tx.execute("UPDATE item SET barcode = $2, branch_id = $3, kind = $4, status = $5, call_no = $6 WHERE id = $1", &[&id, &i.barcode, &i.branch, &i.kind, &i.status, &call]).await

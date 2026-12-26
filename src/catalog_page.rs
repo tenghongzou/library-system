@@ -47,7 +47,7 @@ pub async fn home(State(a): S, Extension(me): User, Query(s): Query<Search>) -> 
     let found = if q.is_empty() { None } else { Some(find(&a, &Params { q: q.into(), ..Default::default() }).await?) };
     Ok(page(&me, "編目", html! {
         h1 { "編目" }
-        p { a.button href="/catalog/new" { "新增書目" } }
+        p { a.button href="/catalog/new" { "新增書目" } " " a.button href="/catalog/external" { "從外館抓書目" } }
         form.search action="/catalog" {
             label for="q" { "條碼、書名、作者或 ISBN" }
             div.row { input #q type="search" name="q" value=(q) maxlength="200" autofocus; button { "查詢" } }
@@ -180,6 +180,73 @@ pub async fn create(State(a): S, Extension(me): User, Form(raw): Raw) -> Result<
         Ok(id) => Ok(Redirect::to(&format!("/catalog/{id}?done=created")).into_response()),
         Err(e) => Ok((StatusCode::UNPROCESSABLE_ENTITY, new_page(&me, &f, Some(&user_error(e)?), &[])).into_response()),
     }
+}
+
+/// 可查的欄位與 bib-1 屬性
+const EXTERNAL: [(&str, i64); 4] = [("ISBN", 7), ("ISSN", 8), ("題名", 4), ("作者", 1003)];
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct External {
+    target: i16,
+    field: i64,
+    q: String,
+    text: String,
+}
+
+pub async fn external(State(a): S, Extension(me): User, Query(f): Query<External>) -> Result<Markup, Fail> {
+    let targets = a.pool.get().await?.query("SELECT id, name, host, port, db FROM z_target ORDER BY id", &[]).await?;
+    let t = targets.iter().find(|t| t.get::<_, i16>(0) == f.target).filter(|_| !f.q.trim().is_empty() && EXTERNAL.iter().any(|e| e.1 == f.field));
+    let q = if matches!(f.field, 7 | 8) { normalize_id(&f.q) } else { f.q.trim().chars().take(200).collect() };
+    let found = match t {
+        Some(t) => Some(crate::z3950::fetch(&crate::z3950::Target { host: t.get(2), port: t.get::<_, i32>(3) as u16, db: t.get(4) }, f.field, &q, 20).await),
+        None => None,
+    };
+    let mut rows = vec![];
+    if let Some(Ok((_, list))) = &found {
+        for m in list {
+            let Some(s) = m.summary() else { continue };
+            // 用 ISBN 或 ISSN 查館內有沒有同一筆
+            let mut dup = None;
+            for n in s.extra.ids.iter().filter(|n| crate::marc::valid_number(n)).take(3) {
+                if let Some(h) = find(&a, &Params { q: n.clone(), ..Default::default() }).await?.1.into_iter().next() {
+                    dup = Some((h.id, h.title));
+                    break;
+                }
+            }
+            rows.push((m, s, dup));
+        }
+    }
+    Ok(page(&me, "從外館抓書目", html! {
+        p { a href="/catalog" { "回編目" } }
+        h1 { "從外館抓書目" }
+        @if targets.is_empty() { p { "還沒有設定可查詢的外館，請管理員在「外館」頁新增。" } } @else {
+            form.filter action="/catalog/external" {
+                div { label for="target" { "外館" } select #target name="target" { @for t in &targets { @let id: i16 = t.get(0); option value=(id) selected[id == f.target] { (t.get::<_, String>(1)) } } } }
+                div { label for="field" { "查詢欄位" } select #field name="field" { @for (n, v) in EXTERNAL { option value=(v) selected[v == f.field] { (n) } } } }
+                div { label for="q" { "查詢內容" } input #q name="q" value=(f.q) required maxlength="200"; }
+                button { "查詢" }
+            }
+        }
+        @match &found {
+            Some(Err(e)) => p.no role="alert" { "查詢失敗：" (e.to_string()) },
+            Some(Ok((n, _))) => { p { "共 " (comma(*n)) " 筆" @if *n > rows.len() as i64 { "，列出前 " (rows.len()) " 筆" } } }
+            None => {}
+        }
+        ul.plainlist { @for (m, s, dup) in &rows { li {
+            strong { (s.title) }
+            p.meta { (kind_name(s.kind as i16)) @if let Some(c) = &s.creator { " · " (c) } @if let Some(y) = s.year { " · " (y) } }
+            @if let Some((id, t)) = dup { p.no { "館內可能已有：" a href=(format!("/catalog/{id}")) { (t) } } }
+            details { summary { "MARC 欄位" } pre.marcview { (m.to_text()) } }
+            form method="post" action="/catalog/external" { input type="hidden" name="target" value=(f.target); input type="hidden" name="text" value=(m.to_text()); button { "收錄這筆" } }
+        } } }
+    }))
+}
+
+pub async fn adopt(State(a): S, Extension(me): User, Form(f): Form<External>) -> Result<Redirect, Fail> {
+    let from: Option<String> = a.pool.get().await?.query_opt("SELECT name FROM z_target WHERE id = $1", &[&f.target]).await?.map(|r| r.get(0));
+    let id = catalog::adopt(&a.pool, &me.by, from.as_deref().unwrap_or("外館"), &f.text).await?;
+    Ok(Redirect::to(&format!("/catalog/{id}?done=created")))
 }
 
 #[derive(Deserialize, Default)]

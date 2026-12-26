@@ -1,5 +1,5 @@
 //! 流通：借書、還書、續借。每個動作與它的稽核紀錄在同一個資料庫交易。
-use crate::auth::{self, By};
+use crate::{auth::{self, By}, hold::{self, Next}, patron::charge};
 use chrono::{DateTime, Utc};
 use deadpool_postgres::Pool;
 use serde::Serialize;
@@ -40,6 +40,10 @@ pub struct Returned {
     pub overdue: bool,
     /// 該送回的分館
     pub home_branch: String,
+    /// 這次產生的逾期費用（元）
+    pub fine: i32,
+    /// 有預約時該怎麼處理
+    pub next: Option<Next>,
 }
 #[derive(Debug, Serialize)]
 pub struct Patron {
@@ -60,7 +64,7 @@ pub async fn checkout(pool: &Pool, by: &By, card: &str, barcode: &str) -> Res<Lo
     let tx = c.transaction().await?;
     // 鎖住讀者，同一張證同時借多件時才不會一起通過冊數檢查
     let s = tx.prepare_cached(
-        "SELECT p.id, p.type_id, p.blocked, p.expires < (now() AT TIME ZONE 'Asia/Taipei')::date, t.max_loans
+        "SELECT p.id, p.type_id, p.blocked, p.expires < (now() AT TIME ZONE 'Asia/Taipei')::date, t.max_loans, t.debt_limit
          FROM patron p JOIN patron_type t ON t.id = p.type_id WHERE card_no = $1 FOR UPDATE OF p").await?;
     let p = tx.query_opt(&s, &[&card]).await?.ok_or(NotFound("查無此借書證"))?;
     let (patron, ptype): (i64, i16) = (p.get(0), p.get(1));
@@ -71,8 +75,8 @@ pub async fn checkout(pool: &Pool, by: &By, card: &str, barcode: &str) -> Res<Lo
         return Err(Denied("借書證已過期"));
     }
     let s = tx.prepare_cached(
-        "SELECT i.id, i.status, r.title, l.loan_days FROM item i JOIN record r ON r.id = i.record_id
-         LEFT JOIN loan_rule l ON l.type_id = $2 AND l.kind = i.kind WHERE i.barcode = $1 FOR SHARE OF i").await?;
+        "SELECT i.id, i.status, r.title, l.loan_days, i.record_id FROM item i JOIN record r ON r.id = i.record_id
+         LEFT JOIN loan_rule l ON l.type_id = $2 AND l.kind = i.kind WHERE i.barcode = $1 FOR NO KEY UPDATE OF i").await?;
     let i = tx.query_opt(&s, &[&barcode, &ptype]).await?.ok_or(NotFound("查無此條碼"))?;
     match i.get::<_, i16>(1) {
         0 => {}
@@ -82,55 +86,100 @@ pub async fn checkout(pool: &Pool, by: &By, card: &str, barcode: &str) -> Res<Lo
         _ => return Err(Denied("此資料已註銷")),
     }
     let days: i32 = i.get::<_, Option<i32>>(3).ok_or(Denied("此類資料不外借"))?;
-    let s = tx.prepare_cached("SELECT count(*), coalesce(min(due_at) < now(), false) FROM loan WHERE patron_id = $1").await?;
+    let s = tx.prepare_cached("SELECT count(*), coalesce(min(due_at) < now(), false), (SELECT coalesce(sum(balance), 0) FROM fee WHERE patron_id = $1 AND balance > 0) FROM loan WHERE patron_id = $1").await?;
     let n = tx.query_one(&s, &[&patron]).await?;
     if n.get(1) {
         return Err(Denied("有逾期未還的資料，歸還後才能再借"));
+    }
+    if n.get::<_, i64>(2) >= p.get::<_, i32>(5) as i64 {
+        return Err(Denied("未繳費用已達上限，請先繳清"));
     }
     if n.get::<_, i64>(0) >= p.get::<_, i32>(4) as i64 {
         return Err(Denied("已達借閱上限"));
     }
     let s = tx.prepare_cached(&format!("INSERT INTO loan (due_at, item_id, patron_id) VALUES ({DUE}, $2, $3) ON CONFLICT DO NOTHING RETURNING due_at")).await?;
     let l = tx.query_opt(&s, &[&days, &i.get::<_, i64>(0), &patron]).await?.ok_or(Denied("此資料已借出"))?;
+    hold::on_checkout(&tx, patron, i.get(0), i.get(4)).await?;
     auth::log(&tx, by, "checkout", barcode, "").await?;
     tx.commit().await?;
     Ok(Loan { barcode: barcode.into(), title: i.get(2), due_at: l.get(0), renewed: 0 })
 }
 
+/// 還書，也用來掃描調撥到館或從預約架取下的資料
 pub async fn checkin(pool: &Pool, by: &By, barcode: &str) -> Res<Returned> {
-    let c = pool.get().await?;
-    let s = c.prepare_cached(
-        "WITH i AS (SELECT i.id, r.title, b.name FROM item i JOIN record r ON r.id = i.record_id JOIN branch b ON b.id = i.branch_id WHERE barcode = $1),
-              d AS (DELETE FROM loan WHERE item_id = (SELECT id FROM i) RETURNING *),
+    let mut c = pool.get().await?;
+    let tx = c.transaction().await?;
+    let s = tx.prepare_cached(
+        "SELECT i.id, r.title, b.name, i.record_id, i.kind, i.status, EXISTS (SELECT 1 FROM hold h WHERE h.record_id = i.record_id)
+         FROM item i JOIN record r ON r.id = i.record_id JOIN branch b ON b.id = i.branch_id WHERE i.barcode = $1 FOR NO KEY UPDATE OF i").await?;
+    let i = tx.query_opt(&s, &[&barcode]).await?.ok_or(NotFound("查無此條碼"))?;
+    let item: i64 = i.get(0);
+    let s = tx.prepare_cached(
+        "WITH d AS (DELETE FROM loan WHERE item_id = $1 RETURNING *),
               h AS (INSERT INTO loan_history (item_id, patron_id, loaned_at, due_at, returned_at, renewed)
-                    SELECT item_id, patron_id, loaned_at, due_at, now(), renewed FROM d),
-              a AS (INSERT INTO audit (staff_id, ip, action, target) SELECT $2, $3, 'checkin', $1 FROM d)
-         SELECT i.title, i.name, (SELECT due_at < now() FROM d) FROM i").await?;
-    let r = c.query_opt(&s, &[&barcode, &by.staff, &by.ip]).await?.ok_or(NotFound("查無此條碼"))?;
-    let overdue: Option<bool> = r.get(2);
-    Ok(Returned { barcode: barcode.into(), title: r.get(0), home_branch: r.get(1), overdue: overdue.ok_or(Denied("此資料目前沒有借出紀錄"))? })
+                    SELECT item_id, patron_id, loaned_at, due_at, now(), renewed FROM d)
+         SELECT d.patron_id, d.due_at < now(), coalesce(least(u.fine_cap, u.fine_per_day * ((now() AT TIME ZONE 'Asia/Taipei')::date - (d.due_at AT TIME ZONE 'Asia/Taipei')::date)), 0)
+         FROM d JOIN patron p ON p.id = d.patron_id LEFT JOIN loan_rule u ON u.type_id = p.type_id AND u.kind = $2").await?;
+    let l = tx.query_opt(&s, &[&item, &i.get::<_, i16>(4)]).await?;
+    let (overdue, fine) = l.as_ref().map_or((false, 0), |l| (l.get(1), l.get::<_, i32>(2)));
+    if let Some(l) = l.as_ref().filter(|_| fine > 0) {
+        charge(&tx, l.get(0), Some(item), 1, fine, "").await?;
+    }
+    // 限館內、修復中等狀態的資料不能外借，不拿來滿足預約
+    let next = if i.get(6) && i.get::<_, i16>(5) == 0 { hold::trap(&tx, by, item, i.get(3), i.get(4)).await? } else { None };
+    if l.is_none() && next.is_none() {
+        return Err(Denied("此資料目前沒有借出紀錄"));
+    }
+    auth::log(&tx, by, "checkin", barcode, "").await?;
+    tx.commit().await?;
+    Ok(Returned { barcode: barcode.into(), title: i.get(1), home_branch: i.get(2), overdue, fine, next })
 }
 
-pub async fn renew(pool: &Pool, by: &By, barcode: &str) -> Res<Loan> {
+/// 讀者弄丟借出的資料：結束借閱、館藏改為遺失，並收取賠償
+pub async fn lost(pool: &Pool, by: &By, barcode: &str, amount: i32) -> Res<()> {
+    if !(0..=1_000_000).contains(&amount) {
+        return Err(Denied("賠償金額要在 0 到 1,000,000 元之間"));
+    }
+    let mut c = pool.get().await?;
+    let tx = c.transaction().await?;
+    let i = tx.query_opt("SELECT id FROM item WHERE barcode = $1 FOR NO KEY UPDATE", &[&barcode]).await?.ok_or(NotFound("查無此條碼"))?;
+    let item: i64 = i.get(0);
+    let l = tx.query_opt(
+        "WITH d AS (DELETE FROM loan WHERE item_id = $1 RETURNING *), h AS (INSERT INTO loan_history (item_id, patron_id, loaned_at, due_at, returned_at, renewed) SELECT item_id, patron_id, loaned_at, due_at, now(), renewed FROM d)
+         SELECT patron_id FROM d", &[&item]).await?.ok_or(Denied("此資料目前沒有借出紀錄"))?;
+    tx.execute("UPDATE item SET status = 3 WHERE id = $1", &[&item]).await?;
+    if amount > 0 {
+        charge(&tx, l.get(0), Some(item), 2, amount, "").await?;
+    }
+    auth::log(&tx, by, "lost", barcode, &format!("賠償 {amount} 元")).await?;
+    Ok(tx.commit().await?)
+}
+
+/// own 有值時只能續借這位讀者自己的
+pub async fn renew(pool: &Pool, by: &By, barcode: &str, own: Option<i64>) -> Res<Loan> {
     let mut c = pool.get().await?;
     let tx = c.transaction().await?;
     let s = tx.prepare_cached(
         "SELECT l.item_id, l.renewed, l.due_at < now(), r.title, u.loan_days, u.max_renew,
-                p.blocked OR p.expires < (now() AT TIME ZONE 'Asia/Taipei')::date
+                p.blocked OR p.expires < (now() AT TIME ZONE 'Asia/Taipei')::date,
+                EXISTS (SELECT 1 FROM hold h WHERE h.record_id = i.record_id AND h.status = 0 AND (h.want_item IS NULL OR h.want_item = i.id))
          FROM item i JOIN loan l ON l.item_id = i.id JOIN patron p ON p.id = l.patron_id JOIN record r ON r.id = i.record_id
-         LEFT JOIN loan_rule u ON u.type_id = p.type_id AND u.kind = i.kind WHERE i.barcode = $1 FOR UPDATE OF l").await?;
-    let r = tx.query_opt(&s, &[&barcode]).await?.ok_or(NotFound("此資料目前沒有借出紀錄"))?;
+         LEFT JOIN loan_rule u ON u.type_id = p.type_id AND u.kind = i.kind WHERE i.barcode = $1 AND ($2::bigint IS NULL OR l.patron_id = $2) FOR UPDATE OF l").await?;
+    let r = tx.query_opt(&s, &[&barcode, &own]).await?.ok_or(NotFound("此資料目前沒有借出紀錄"))?;
     if r.get(6) {
         return Err(Denied("借書證已停權或過期"));
     }
     if r.get(2) {
         return Err(Denied("已逾期，不能續借"));
     }
+    if r.get(7) {
+        return Err(Denied("有其他讀者預約，不能續借"));
+    }
     let days: i32 = r.get::<_, Option<i32>>(4).ok_or(Denied("此類資料不外借"))?;
     if r.get::<_, i16>(1) >= r.get::<_, i16>(5) {
         return Err(Denied("已達續借次數上限"));
     }
-    let s = tx.prepare_cached(&format!("UPDATE loan SET due_at = {DUE}, renewed = renewed + 1 WHERE item_id = $2 RETURNING due_at, renewed")).await?;
+    let s = tx.prepare_cached(&format!("UPDATE loan SET due_at = {DUE}, renewed = renewed + 1, noticed = 0 WHERE item_id = $2 RETURNING due_at, renewed")).await?;
     let l = tx.query_one(&s, &[&days, &r.get::<_, i64>(0)]).await?;
     auth::log(&tx, by, "renew", barcode, "").await?;
     tx.commit().await?;
@@ -192,9 +241,9 @@ pub(crate) mod tests {
         assert_eq!(checkout(&p, &By::default(), "OLD", "B2").await.unwrap_err(), Denied("借書證已過期"));
         assert_eq!(checkout(&p, &By::default(), "P1", "nope").await.unwrap_err(), NotFound("查無此條碼"));
 
-        assert_eq!(renew(&p, &By::default(), "B1").await.unwrap().renewed, 1);
-        assert_eq!(renew(&p, &By::default(), "B1").await.unwrap().renewed, 2);
-        assert_eq!(renew(&p, &By::default(), "B1").await.unwrap_err(), Denied("已達續借次數上限"));
+        assert_eq!(renew(&p, &By::default(), "B1", None).await.unwrap().renewed, 1);
+        assert_eq!(renew(&p, &By::default(), "B1", None).await.unwrap().renewed, 2);
+        assert_eq!(renew(&p, &By::default(), "B1", None).await.unwrap_err(), Denied("已達續借次數上限"));
         assert_eq!(patron(&p, &By::default(), "P1").await.unwrap().loans.len(), 1);
 
         let r = checkin(&p, &By::default(), "B1").await.unwrap();
@@ -208,8 +257,8 @@ pub(crate) mod tests {
         checkout(&p, &By::default(), "P1", "B1").await.unwrap();
         c.batch_execute("UPDATE loan SET due_at = now() - interval '1 day'").await.unwrap();
         assert_eq!(checkout(&p, &By::default(), "P1", "B2").await.unwrap_err(), Denied("有逾期未還的資料，歸還後才能再借"));
-        assert_eq!(renew(&p, &By::default(), "B1").await.unwrap_err(), Denied("已逾期，不能續借"));
-        let by = By { staff: Some(7), ip: Some("192.0.2.1".parse().unwrap()) };
+        assert_eq!(renew(&p, &By::default(), "B1", None).await.unwrap_err(), Denied("已逾期，不能續借"));
+        let by = By { staff: Some(7), ip: Some("192.0.2.1".parse().unwrap()), ..Default::default() };
         assert!(checkin(&p, &by, "B1").await.unwrap().overdue);
 
         // 成功的才有紀錄，被拒絕的整筆交易取消；還書也要記到人

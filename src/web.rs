@@ -1,6 +1,6 @@
 //! 公開查詢網站（OPAC）、流通櫃檯與 JSON API。
-use crate::{auth, authority, authority_page as authp, catalog_page as cat, circ::{self, CircError}, db, index::{Engine, Found, MAX_PAGE, PAGE, Params}, marc::{Heading, Marc, kind_name}, staff::{self, Guard, User}, text::heading_key};
-use anyhow::Result;
+use crate::{auth, authority, authority_page as authp, catalog_page as cat, circ::{self, CircError}, db, hold::{self}, notice, patron_page as pat, reader_page as reader, index::{Engine, Found, MAX_PAGE, PAGE, Params}, marc::{Heading, Marc, kind_name}, staff::{self, Guard, User}, text::heading_key};
+use anyhow::{Context, Result};
 use axum::{
     Extension, Json, Router,
     extract::{Path, Query, State},
@@ -17,9 +17,9 @@ use tokio::sync::Semaphore;
 
 pub struct App {
     pub pool: Pool,
-    engine: Engine,
+    pub engine: Engine,
     /// 查詢吃 CPU，超過核心數的同時查詢只會互相拖慢，讓它們排隊
-    slots: Semaphore,
+    pub slots: Semaphore,
 }
 impl App {
     pub fn new(pool: Pool, engine: Engine) -> Self {
@@ -51,7 +51,7 @@ impl IntoResponse for Fail {
     }
 }
 
-pub async fn serve(url: &str, root: &std::path::Path, listen: &str) -> Result<()> {
+pub async fn serve(url: &str, root: &std::path::Path, listen: &str, mailer: Option<notice::Mailer>, sip: Option<String>, z3950: Option<String>) -> Result<()> {
     db::migrate(url).await?;
     let app = Arc::new(App::new(db::pool(url, 32)?, Engine::new(root)?));
     // 先載入詞典，第一位使用者才不用等
@@ -73,6 +73,39 @@ pub async fn serve(url: &str, root: &std::path::Path, listen: &str) -> Result<()
             tokio::time::sleep(Duration::from_millis(wait)).await;
         }
     });
+    // 到期提醒與逾期未取，每 10 分鐘檢查；寄信獨立進行，郵件主機變慢時不影響其他工作
+    let bg = app.clone();
+    tokio::spawn(async move {
+        loop {
+            if let Err(e) = notice::remind(&bg.pool).await {
+                tracing::error!("產生到期通知失敗：{e:?}");
+            }
+            loop {
+                match hold::expire(&bg.pool).await {
+                    Ok(500) => continue,
+                    Ok(_) => break,
+                    Err(e) => {
+                        tracing::error!("處理逾期預約失敗：{e:?}");
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(600)).await;
+        }
+    });
+    if let Some(m) = mailer {
+        let bg = app.clone();
+        tokio::spawn(async move {
+            loop {
+                match m.send_one(&bg.pool).await {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(e) => tracing::error!("寄送通知失敗：{e:#}"),
+                }
+                tokio::time::sleep(Duration::from_secs(15)).await;
+            }
+        });
+    }
     let bg = app.clone();
     tokio::spawn(async move {
         loop {
@@ -87,6 +120,17 @@ pub async fn serve(url: &str, root: &std::path::Path, listen: &str) -> Result<()
         }
     });
 
+    // 埠先全部開好，設定有誤時啟動就會失敗，而不是少了一項服務卻沒人發現
+    if let Some(at) = sip {
+        let l = tokio::net::TcpListener::bind(&at).await.with_context(|| format!("無法開啟 SIP2 的 {at}"))?;
+        tracing::info!("自助借還機（SIP2）：{at}");
+        tokio::spawn(crate::sip::serve(app.pool.clone(), l));
+    }
+    if let Some(at) = z3950 {
+        let l = tokio::net::TcpListener::bind(&at).await.with_context(|| format!("無法開啟 Z39.50 的 {at}"))?;
+        tracing::info!("Z39.50：{at}");
+        tokio::spawn(crate::z3950::serve(app.clone(), l));
+    }
     let l = tokio::net::TcpListener::bind(listen).await?;
     tracing::info!("服務啟動於 http://{listen}");
     axum::serve(l, router(app).into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(async { drop(tokio::signal::ctrl_c().await) }).await?;
@@ -107,9 +151,29 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/staff", get(staff::list).post(staff::add))
         .route("/staff/{id}", get(staff::edit_form).post(staff::edit))
         .route("/staff/{id}/reset", post(staff::reset)), Some(auth::ADMIN), false);
+    let patrons = need(Router::new()
+        .route("/patrons", get(pat::list))
+        .route("/patrons/new", get(pat::new_form).post(pat::create))
+        .route("/patrons/{id}", get(pat::view).post(pat::save))
+        .route("/patrons/{id}/{what}", post(pat::act))
+        .route("/holds", get(pat::holds)), Some(auth::CIRC), false);
+    let rules = need(Router::new()
+        .route("/rules", get(pat::rules).post(pat::save_rules))
+        .route("/terminals", get(pat::terminals).post(pat::add_terminal))
+        .route("/terminals/{id}", post(pat::edit_terminal))
+        .route("/targets", get(pat::targets).post(pat::edit_targets)), Some(auth::ADMIN), false);
+    let my = Router::new()
+        .route("/my", get(reader::home))
+        .route("/my/renew", post(reader::renew))
+        .route("/my/hold", get(reader::hold_form).post(reader::place))
+        .route("/my/holds/{id}/cancel", post(reader::cancel))
+        .route("/my/account", get(reader::account).post(reader::change))
+        .route("/my/logout", post(reader::logout))
+        .route_layer(middleware::from_fn_with_state(app.clone(), reader::guard));
     let catalog = need(Router::new()
         .route("/catalog", get(cat::home))
         .route("/catalog/new", get(cat::new_form).post(cat::create))
+        .route("/catalog/external", get(cat::external).post(cat::adopt))
         .route("/catalog/{id}", get(cat::record).post(cat::save))
         .route("/catalog/{id}/delete", post(cat::delete))
         .route("/catalog/{id}/restore", post(cat::restore))
@@ -124,11 +188,12 @@ pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/", get(home))
         .route("/record/{id}", get(record))
+        .route("/my/login", get(reader::login_form).post(reader::login))
         .route("/login", get(staff::login_form).post(staff::login))
         .route("/api/search", get(api_search))
         .route("/api/record/{id}/marc", get(raw_marc))
         .route("/healthz", get(health))
-        .merge(api).merge(names).merge(desk).merge(catalog).merge(admin).merge(audit).merge(own)
+        .merge(api).merge(names).merge(desk).merge(catalog).merge(admin).merge(audit).merge(own).merge(patrons).merge(rules).merge(my)
         .layer(middleware::from_fn(staff::gate))
         .layer(middleware::map_response(security_headers))
         .with_state(app)
@@ -177,7 +242,7 @@ async fn checkin(State(a): S, Extension(me): User, Json(b): Json<Code>) -> Respo
     circ_reply(circ::checkin(&a.pool, &me.by, b.barcode.trim()).await)
 }
 async fn renew(State(a): S, Extension(me): User, Json(b): Json<Code>) -> Response {
-    circ_reply(circ::renew(&a.pool, &me.by, b.barcode.trim()).await)
+    circ_reply(circ::renew(&a.pool, &me.by, b.barcode.trim(), None).await)
 }
 async fn patron(State(a): S, Extension(me): User, Path(card): Path<String>) -> Response {
     circ_reply(circ::patron(&a.pool, &me.by, card.trim()).await)
@@ -213,7 +278,7 @@ pub async fn find(a: &Arc<App>, p: &Params) -> Result<(Arc<Found>, Vec<Hit>), Fa
     let s = c.prepare_cached(
         "SELECT r.id, r.kind, r.title, r.creator, r.year, r.class_no, r.unit_count,
                 (SELECT count(*) FROM (SELECT 1 FROM item i WHERE i.record_id = r.id AND i.status <> 4 LIMIT 100) x),
-                EXISTS (SELECT 1 FROM item i WHERE i.record_id = r.id AND i.status = 0 AND NOT EXISTS (SELECT 1 FROM loan l WHERE l.item_id = i.id)), r.marc
+                EXISTS (SELECT 1 FROM item i WHERE i.record_id = r.id AND i.status = 0 AND NOT EXISTS (SELECT 1 FROM loan l WHERE l.item_id = i.id) AND NOT EXISTS (SELECT 1 FROM hold h WHERE h.item_id = i.id)), r.marc
          FROM unnest($1::bigint[]) WITH ORDINALITY o(id, n) JOIN record r ON r.id = o.id WHERE NOT r.deleted ORDER BY o.n").await?;
     let rows = c.query(&s, &[&found.ids]).await?;
     // 作者一律顯示權威紀錄的首選名稱
@@ -292,7 +357,7 @@ fn link(p: &Params) -> String {
 }
 
 fn page(title: &str, body: Markup) -> Markup {
-    layout(title, html! { a href="/login" { "館員登入" } }, body)
+    layout(title, html! { a href="/my" { "我的借閱" } a href="/login" { "館員登入" } }, body)
 }
 
 pub fn layout(title: &str, nav: Markup, body: Markup) -> Markup {
@@ -422,7 +487,7 @@ struct After {
 
 async fn record(State(a): S, Path(id): Path<i64>, Query(after): Query<After>, h: HeaderMap) -> Result<Markup, Fail> {
     // 一般讀者沒有登入 cookie，不會多查資料庫
-    let editor = match staff::cookie(&h) {
+    let editor = match staff::cookie(&h, staff::COOKIE) {
         Some(t) => auth::session(&a.pool, t, None).await?.is_some_and(|m| !m.must_change && m.has(auth::CATALOG)),
         None => false,
     };
@@ -430,7 +495,7 @@ async fn record(State(a): S, Path(id): Path<i64>, Query(after): Query<After>, h:
     let s = c.prepare_cached("SELECT r.kind, r.title, r.creator, r.year, r.lang, r.class_no, r.unit_count, r.marc, p.id, p.title FROM record r LEFT JOIN record p ON p.id = r.parent_id WHERE r.id = $1 AND NOT r.deleted").await?;
     let r = c.query_opt(&s, &[&id]).await?.ok_or(Fail(StatusCode::NOT_FOUND, "查無此書目".into()))?;
     let s = c.prepare_cached(
-        "SELECT i.id, i.barcode, b.name, i.status, i.call_no, l.due_at AT TIME ZONE 'Asia/Taipei' FROM item i JOIN branch b ON b.id = i.branch_id LEFT JOIN loan l ON l.item_id = i.id
+        "SELECT i.id, i.barcode, b.name, i.status, i.call_no, l.due_at AT TIME ZONE 'Asia/Taipei', EXISTS (SELECT 1 FROM hold h WHERE h.item_id = i.id) FROM item i JOIN branch b ON b.id = i.branch_id LEFT JOIN loan l ON l.item_id = i.id
          WHERE i.record_id = $1 AND i.id > $2 AND i.status <> 4 ORDER BY i.id LIMIT 51").await?;
     let items = c.query(&s, &[&id, &after.item]).await?;
     let s = c.prepare_cached("SELECT id, title, kind FROM record WHERE parent_id = $1 AND id > $2 AND NOT deleted ORDER BY id LIMIT 51").await?;
@@ -469,6 +534,7 @@ async fn record(State(a): S, Path(id): Path<i64>, Query(after): Query<After>, h:
         }
         @if !items.is_empty() { section {
             h2 { "館藏" }
+            p { a.button href=(format!("/my/hold?record={id}")) { "預約" } }
             table {
                 thead { tr { th { "條碼" } th { "館別" } th { "索書號" } th { "狀態" } } }
                 tbody { @for i in items.iter().take(50) { @let due: Option<chrono::NaiveDateTime> = i.get(5); tr {
@@ -476,6 +542,7 @@ async fn record(State(a): S, Path(id): Path<i64>, Query(after): Query<After>, h:
                     td { (i.get::<_, Option<String>>(4).or(class.clone()).unwrap_or_default()) }
                     td { @match (due, i.get::<_, i16>(3)) {
                         (Some(d), _) => { span.no { "借出，" (d.format("%Y-%m-%d")) " 到期" } }
+                        (_, 0) if i.get(6) => { span.no { "預約保留中" } }
                         (_, 0) => { span.yes { "在架" } } (_, 1) => { "限館內使用" } (_, 2) => { "修復中" } _ => { "遺失" }
                     } }
                 } } }

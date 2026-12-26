@@ -1,5 +1,5 @@
 //! 館員帳號、登入狀態與稽核紀錄。
-use crate::circ::{CircError::{Denied, Internal, NotFound}, Res};
+use crate::circ::{CircError::{Denied, Internal, Invalid, NotFound}, Res};
 use argon2::{Argon2, password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash}};
 use deadpool_postgres::{GenericClient, Pool};
 use sha2::{Digest, Sha256};
@@ -13,23 +13,29 @@ pub const ADMIN: &str = "admin";
 /// 新增角色時，資料庫 staff.roles 的檢查條件也要一起改
 pub const ROLES: [(&str, &str); 4] = [(CIRC, "流通"), (CATALOG, "編目"), (AUDIT, "稽核"), (ADMIN, "帳號管理")];
 
-pub const ACTIONS: [(&str, &str); 21] = [
+pub const ACTIONS: [(&str, &str); 34] = [
     ("checkout", "借書"), ("checkin", "還書"), ("renew", "續借"), ("patron_view", "查閱讀者"),
     ("record_add", "新增書目"), ("record_edit", "修改書目"), ("record_delete", "刪除書目"), ("record_restore", "還原書目"), ("item_add", "新增館藏"), ("item_edit", "修改館藏"),
     ("auth_add", "新增權威"), ("auth_edit", "修改權威"), ("auth_delete", "刪除權威"),
+    ("hold_add", "預約"), ("hold_cancel", "取消預約"), ("hold_expire", "預約逾期"), ("lost", "登記遺失"), ("fee_add", "加收費用"), ("fee_pay", "收款"), ("fee_waive", "減免"),
+    ("patron_save", "修改讀者"), ("patron_reset", "重設讀者密碼"), ("rule_edit", "修改規則"), ("terminal_add", "新增自助機"), ("terminal_edit", "修改自助機"), ("target_edit", "修改外館"),
     ("login", "登入"), ("login_fail", "登入失敗"), ("logout", "登出"), ("denied", "權限不足"),
     ("password", "更改密碼"), ("staff_add", "新增帳號"), ("staff_edit", "修改帳號"), ("staff_reset", "重設密碼"),
 ];
 
 const MAX_FAILED: i32 = 10;
 /// 閒置 2 小時或登入滿 12 小時就要重新登入
-const ALIVE: &str = "last_seen > now() - interval '2 hours' AND s.created_at > now() - interval '12 hours'";
+pub const ALIVE: &str = "last_seen > now() - interval '2 hours' AND s.created_at > now() - interval '12 hours'";
 
-/// 誰做的。staff 為 None 表示由主機指令執行
-#[derive(Debug, Clone, Copy, Default)]
+/// 誰做的。staff 與 via 都是 None 表示由主機指令執行
+#[derive(Debug, Clone, Default)]
 pub struct By {
     pub staff: Option<i64>,
     pub ip: Option<IpAddr>,
+    /// 在哪一館操作，決定還書後要留在本館還是送走
+    pub branch: Option<i16>,
+    /// 不是館員操作時的來源，例如「讀者自助」或自助機名稱
+    pub via: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -50,14 +56,18 @@ impl Me {
 }
 
 pub async fn log(c: &impl GenericClient, by: &By, action: &str, target: &str, detail: &str) -> Result<(), tokio_postgres::Error> {
-    let s = c.prepare_cached("INSERT INTO audit (staff_id, ip, action, target, detail) VALUES ($1, $2, $3, $4, $5)").await?;
-    c.execute(&s, &[&by.staff, &by.ip, &action, &target, &detail]).await?;
+    let s = c.prepare_cached("INSERT INTO audit (staff_id, ip, action, target, detail, via) VALUES ($1, $2, $3, $4, $5, $6)").await?;
+    c.execute(&s, &[&by.staff, &by.ip, &action, &target, &detail, &by.via]).await?;
     Ok(())
 }
 
 pub fn role_names(roles: &[String]) -> String {
     let v: Vec<_> = ROLES.iter().filter(|r| roles.iter().any(|x| x == r.0)).map(|r| r.1).collect();
     if v.is_empty() { "無".into() } else { v.join("、") }
+}
+
+pub fn new_token() -> Res<String> {
+    Ok(random::<32>()?.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 fn random<const N: usize>() -> Res<[u8; N]> {
@@ -67,7 +77,7 @@ fn random<const N: usize>() -> Res<[u8; N]> {
 }
 
 /// 80 位元的臨時密碼，去掉容易看錯的字母
-fn temp_password() -> Res<String> {
+pub fn temp_password() -> Res<String> {
     const A: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
     let c: Vec<char> = random::<16>()?.iter().map(|b| A[(b & 31) as usize] as char).collect();
     Ok(c.chunks(4).map(|x| x.iter().collect::<String>()).collect::<Vec<_>>().join("-"))
@@ -79,19 +89,30 @@ async fn hashing<T: Send + 'static>(f: impl FnOnce() -> Res<T> + Send + 'static)
     let _slot = SLOTS.acquire().await.map_err(|e| Internal(e.to_string()))?;
     tokio::task::spawn_blocking(f).await.map_err(|e| Internal(e.to_string()))?
 }
-async fn hash(pw: String) -> Res<String> {
+pub async fn hash(pw: String) -> Res<String> {
     hashing(move || Argon2::default().hash_password(pw.as_bytes()).map(|h| h.to_string()).map_err(|e| Internal(e.to_string()))).await
+}
+
+/// 館員與讀者共用同一套密碼核對與鎖定
+#[derive(Clone, Copy)]
+pub enum Who {
+    Staff,
+    Patron,
 }
 
 /// 核對密碼，回傳帳號編號與當時的雜湊。
 /// 先記一次失敗再核對，同時送出大量猜測也不會超過次數上限。
-async fn verify(pool: &Pool, username: &str, pw: String) -> Res<Option<(i64, String)>> {
+pub async fn verify(pool: &Pool, who: Who, username: &str, pw: String) -> Res<Option<(i64, String)>> {
     static DUMMY: OnceLock<String> = OnceLock::new();
+    let table = match who {
+        Who::Staff => ("staff", "username = $1 AND NOT disabled"),
+        Who::Patron => ("patron", "card_no = $1 AND pw_hash IS NOT NULL"),
+    };
     let r = pool.get().await?.query_opt(
-        "UPDATE staff SET
+        &format!("UPDATE {} SET
            locked_until = CASE WHEN locked_until IS NULL AND failed + 1 >= $2 THEN now() + interval '15 minutes' END,
            failed = CASE WHEN locked_until IS NULL THEN failed + 1 ELSE 1 END
-         WHERE username = $1 AND NOT disabled AND (locked_until IS NULL OR locked_until <= now()) RETURNING id, pw_hash",
+         WHERE {} AND (locked_until IS NULL OR locked_until <= now()) RETURNING id, pw_hash", table.0, table.1),
         &[&username, &MAX_FAILED]).await?;
     let found = r.map(|r| (r.get::<_, i64>(0), r.get::<_, String>(1)));
     // 帳號不存在時也做一次雜湊，回應時間才不會透露帳號是否存在
@@ -116,27 +137,27 @@ async fn verify(pool: &Pool, username: &str, pw: String) -> Res<Option<(i64, Str
 /// 成功時回傳要放進 cookie 的權杖
 pub async fn login(pool: &Pool, username: &str, pw: String, ip: Option<IpAddr>) -> Res<Option<String>> {
     let username = username.trim().to_lowercase();
-    let ok = verify(pool, &username, pw).await?;
+    let ok = verify(pool, Who::Staff, &username, pw).await?;
     let mut c = pool.get().await?;
     if let Some((id, h)) = ok {
-        let token: String = random::<32>()?.iter().map(|b| format!("{b:02x}")).collect();
+        let token = new_token()?;
         let tx = c.transaction().await?;
         // 再比對一次雜湊：核對期間密碼可能剛被重設，或帳號剛被停用
         let n = tx.execute("UPDATE staff SET failed = 0, locked_until = NULL WHERE id = $1 AND pw_hash = $2 AND NOT disabled", &[&id, &h]).await?;
         if n == 1 {
             tx.execute("INSERT INTO session (token_hash, staff_id) VALUES ($1, $2)", &[&digest(&token), &id]).await?;
-            log(&tx, &By { staff: Some(id), ip }, "login", &username, "").await?;
+            log(&tx, &By { staff: Some(id), ip, ..Default::default() }, "login", &username, "").await?;
             tx.commit().await?;
             return Ok(Some(token));
         }
     }
     // 不記下不存在的帳號名稱：有人會誤把密碼打在帳號欄
     let known = c.query_opt("SELECT 1 FROM staff WHERE username = $1", &[&username]).await?.is_some();
-    log(&c, &By { staff: None, ip }, "login_fail", if known { &username } else { "（不存在的帳號）" }, "").await?;
+    log(&c, &By { ip, ..Default::default() }, "login_fail", if known { &username } else { "（不存在的帳號）" }, "").await?;
     Ok(None)
 }
 
-fn digest(token: &str) -> Vec<u8> {
+pub fn digest(token: &str) -> Vec<u8> {
     Sha256::digest(token.as_bytes()).to_vec()
 }
 
@@ -144,14 +165,14 @@ fn digest(token: &str) -> Vec<u8> {
 pub async fn session(pool: &Pool, token: &str, ip: Option<IpAddr>) -> Res<Option<Me>> {
     let (c, token) = (pool.get().await?, digest(token));
     let s = c.prepare_cached(&format!(
-        "SELECT u.id, u.username, u.name, b.name, u.roles, u.must_change, s.last_seen < now() - interval '1 minute'
+        "SELECT u.id, u.username, u.name, b.name, u.roles, u.must_change, s.last_seen < now() - interval '1 minute', u.branch_id
          FROM session s JOIN staff u ON u.id = s.staff_id JOIN branch b ON b.id = u.branch_id WHERE token_hash = $1 AND NOT u.disabled AND {ALIVE}")).await?;
     let Some(r) = c.query_opt(&s, &[&token]).await? else { return Ok(None) };
     if r.get(6) {
         c.execute("UPDATE session SET last_seen = now() WHERE token_hash = $1", &[&token]).await?;
     }
     let id = r.get(0);
-    Ok(Some(Me { by: By { staff: Some(id), ip }, id, username: r.get(1), name: r.get(2), branch: r.get(3), roles: r.get(4), must_change: r.get(5), token }))
+    Ok(Some(Me { by: By { staff: Some(id), ip, branch: Some(r.get(7)), via: None }, id, username: r.get(1), name: r.get(2), branch: r.get(3), roles: r.get(4), must_change: r.get(5), token }))
 }
 
 pub async fn logout(pool: &Pool, me: &Me) -> Res<()> {
@@ -164,24 +185,30 @@ pub async fn logout(pool: &Pool, me: &Me) -> Res<()> {
 
 pub async fn purge_sessions(pool: &Pool) -> Res<()> {
     pool.get().await?.execute(&format!("DELETE FROM session s WHERE NOT ({ALIVE})"), &[]).await?;
+    pool.get().await?.execute(&format!("DELETE FROM patron_session s WHERE NOT ({ALIVE})"), &[]).await?;
     Ok(())
 }
 
-pub async fn change_password(pool: &Pool, me: &Me, old: String, new: String) -> Res<()> {
+pub fn check_password(new: &str, account: &str, min: usize) -> Res<()> {
     let mut seen: Vec<char> = new.chars().collect();
     let len = seen.len();
     seen.sort_unstable();
     seen.dedup();
-    if !(12..=128).contains(&len) {
-        return Err(Denied("新密碼要 12 到 128 個字元"));
+    if !(min..=128).contains(&len) {
+        return Err(Invalid(format!("新密碼要 {min} 到 128 個字元")));
     }
-    if seen.len() < 6 || new.to_lowercase().contains(&me.username) {
-        return Err(Denied("新密碼太容易猜到：不要包含帳號，也不要大量重複同一個字元"));
+    if seen.len() < 5 || new.to_lowercase().contains(&account.to_lowercase()) {
+        return Err(Denied("新密碼太容易猜到：不要包含帳號或證號，也不要大量重複同一個字元"));
     }
+    Ok(())
+}
+
+pub async fn change_password(pool: &Pool, me: &Me, old: String, new: String) -> Res<()> {
+    check_password(&new, &me.username, 12)?;
     if old == new {
         return Err(Denied("新密碼不能和目前的密碼相同"));
     }
-    let (id, h) = verify(pool, &me.username, old).await?.ok_or(Denied("目前的密碼不正確，或帳號因多次輸入錯誤暫時鎖定"))?;
+    let (id, h) = verify(pool, Who::Staff, &me.username, old).await?.ok_or(Denied("目前的密碼不正確，或帳號因多次輸入錯誤暫時鎖定"))?;
     let new = hash(new).await?;
     let mut c = pool.get().await?;
     let tx = c.transaction().await?;
@@ -310,7 +337,7 @@ mod tests {
 
         let new = "correct horse battery".to_string();
         for bad in ["short", "aaaaaaaaaaaaaaa", "my-boss-is-great", temp.as_str()] {
-            assert!(matches!(change_password(&p, &me, temp.clone(), bad.into()).await, Err(Denied(_))), "{bad}");
+            assert!(change_password(&p, &me, temp.clone(), bad.into()).await.is_err(), "{bad}");
         }
         assert!(change_password(&p, &me, "wrong".into(), new.clone()).await.is_err());
         change_password(&p, &me, temp.clone(), new.clone()).await.unwrap();

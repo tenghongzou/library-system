@@ -242,7 +242,66 @@ pub struct Found {
     pub decades: Vec<(i16, u64)>,
 }
 
+/// Z39.50 查詢樹
+#[derive(Clone, Debug)]
+pub enum Rpn {
+    Term(Use, String),
+    And(Box<Rpn>, Box<Rpn>),
+    Or(Box<Rpn>, Box<Rpn>),
+    Not(Box<Rpn>, Box<Rpn>),
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Use {
+    Any,
+    Title,
+    Author,
+    Subject,
+    /// ISBN、ISSN、LCCN
+    Number,
+    Year,
+    /// 本系統的書目編號
+    Record,
+}
+
 impl Engine {
+    fn rpn_query(&self, q: &Rpn) -> Box<dyn Query> {
+        let f = &self.fields;
+        let both = |a: &Rpn, x, b: &Rpn, y| Box::new(BooleanQuery::new(vec![(x, self.rpn_query(a)), (y, self.rpn_query(b))])) as Box<dyn Query>;
+        let none = || Box::new(tantivy::query::EmptyQuery) as Box<dyn Query>;
+        let num = |field, s: &str| match s.trim().parse::<u64>() {
+            Ok(n) => Box::new(RangeQuery::new(Bound::Included(Term::from_field_u64(field, n)), Bound::Included(Term::from_field_u64(field, n)))) as Box<dyn Query>,
+            Err(_) => none(),
+        };
+        match q {
+            Rpn::And(a, b) => both(a, Occur::Must, b, Occur::Must),
+            Rpn::Or(a, b) => both(a, Occur::Should, b, Occur::Should),
+            Rpn::Not(a, b) => both(a, Occur::Must, b, Occur::MustNot),
+            Rpn::Term(_, t) if t.trim().is_empty() => none(),
+            Rpn::Term(Use::Any, t) => self.query(&Params { q: t.clone(), ..Default::default() }),
+            Rpn::Term(Use::Number, t) => Box::new(TermQuery::new(Term::from_field_text(f.ids, &marc::normalize_id(t)), IndexRecordOption::Basic)),
+            Rpn::Term(Use::Year, t) => num(f.year, t),
+            Rpn::Term(Use::Record, t) => num(f.id, t),
+            Rpn::Term(u, t) => {
+                let field = match u { Use::Title => f.title, Use::Author => f.names, _ => f.subjects };
+                let words: Vec<(Occur, Box<dyn Query>)> = text::query_units(t).into_iter().map(|w| {
+                    let mut t: Vec<Term> = w.iter().map(|w| Term::from_field_text(field, w)).collect();
+                    (Occur::Must, if t.len() == 1 { Box::new(TermQuery::new(t.remove(0), IndexRecordOption::Basic)) as Box<dyn Query> } else { Box::new(PhraseQuery::new(t)) })
+                }).collect();
+                if words.is_empty() { none() } else { Box::new(BooleanQuery::new(words)) }
+            }
+        }
+    }
+
+    /// 依書目編號排序，分段讀取時順序才固定
+    pub fn rpn(&self, q: &Rpn, offset: usize, limit: usize) -> Result<(u64, Vec<i64>)> {
+        let (s, q) = (self.handle().reader.searcher(), self.rpn_query(q));
+        if limit == 0 {
+            return Ok((q.count(&s)? as u64, vec![]));
+        }
+        let (n, d) = s.search(&q, &(tantivy::collector::Count, TopDocs::with_limit(limit).and_offset(offset).order_by_fast_field::<u64>("id", Order::Asc)))?;
+        Ok((n as u64, d.into_iter().filter_map(|x| x.0).map(|i| i as i64).collect()))
+    }
+
     pub fn new(root: &Path) -> Result<Engine> {
         let e = Engine { root: root.into(), fields: schema().1, open: RwLock::new(None), cache: Mutex::default() };
         if current(root).is_none() {

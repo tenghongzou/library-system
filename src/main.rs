@@ -7,12 +7,19 @@ mod catalog;
 mod catalog_page;
 mod circ;
 mod db;
+mod hold;
 mod import;
 mod index;
 mod marc;
+mod notice;
+mod patron;
+mod patron_page;
+mod reader_page;
+mod sip;
 mod staff;
 mod text;
 mod web;
+mod z3950;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -68,6 +75,21 @@ enum Cmd {
     Serve {
         #[arg(long, env = "LIBRARY_LISTEN", default_value = "127.0.0.1:8095")]
         listen: String,
+        /// 寄信主機，例如 smtps://帳號:密碼@smtp.example.com。不設定就只在網站顯示通知
+        #[arg(long, env = "LIBRARY_SMTP_URL", hide_env_values = true)]
+        smtp_url: Option<String>,
+        /// 寄件人，例如「圖書館 <library@example.com>」
+        #[arg(long, env = "LIBRARY_MAIL_FROM", requires = "smtp_url")]
+        mail_from: Option<String>,
+        /// 通知信中的網站網址
+        #[arg(long, env = "LIBRARY_PUBLIC_URL", default_value = "")]
+        public_url: String,
+        /// 自助借還機（SIP2）的監聽位址，例如 192.168.1.10:6001。沒有加密，不可對外開放
+        #[arg(long, env = "LIBRARY_SIP_LISTEN")]
+        sip: Option<String>,
+        /// Z39.50 的監聽位址，例如 0.0.0.0:210
+        #[arg(long, env = "LIBRARY_Z3950_LISTEN")]
+        z3950: Option<String>,
     },
     /// 建立管理員帳號並印出臨時密碼；帳號已存在時重設密碼、解除停用並補齊權限
     Admin { username: String },
@@ -120,7 +142,14 @@ async fn main() -> Result<()> {
             println!("已索引 {n} 筆書目，{:.0} 秒", t.elapsed().as_secs_f64());
         }
         Cmd::Stat => db::refresh_stat(&mut db::connect(&url).await?).await?,
-        Cmd::Serve { listen } => web::serve(&url, &root, &listen).await?,
+        Cmd::Serve { listen, smtp_url, mail_from, public_url, sip, z3950 } => {
+            let mailer = match (smtp_url.filter(|s| !s.is_empty()), mail_from) {
+                (Some(u), Some(f)) => Some(notice::Mailer::new(&u, &f, &public_url)?),
+                (Some(_), None) => anyhow::bail!("設定 LIBRARY_SMTP_URL 時也要設定 LIBRARY_MAIL_FROM"),
+                _ => None,
+            };
+            web::serve(&url, &root, &listen, mailer, sip.filter(|s| !s.is_empty()), z3950.filter(|s| !s.is_empty())).await?
+        }
         Cmd::Admin { username } => {
             db::migrate(&url).await?;
             match auth::bootstrap(&db::pool(&url, 2)?, &username).await {

@@ -195,6 +195,22 @@ impl Marc {
         o
     }
 
+    pub fn to_xml(&self) -> String {
+        let esc = |s: &str| quick_xml::escape::escape(s.replace(|c: char| c.is_control(), "").as_str()).into_owned();
+        let mut o = format!("<record xmlns=\"http://www.loc.gov/MARC21/slim\"><leader>{}</leader>", esc(&self.leader));
+        for f in &self.fields {
+            if f.tag.starts_with("00") {
+                o += &format!("<controlfield tag=\"{}\">{}</controlfield>", esc(&f.tag), esc(f.subs.first().map_or("", |s| &s.1)));
+                continue;
+            }
+            let ind: Vec<char> = f.ind.chars().chain([' ', ' ']).take(2).collect();
+            o += &format!("<datafield tag=\"{}\" ind1=\"{}\" ind2=\"{}\">", esc(&f.tag), esc(&ind[0].to_string()), esc(&ind[1].to_string()));
+            f.subs.iter().for_each(|(c, v)| o += &format!("<subfield code=\"{}\">{}</subfield>", esc(&c.to_string()), esc(v)));
+            o += "</datafield>";
+        }
+        o + "</record>"
+    }
+
     pub fn from_text(text: &str) -> Result<Marc> {
         let (mut leader, mut fields) = (None, vec![]);
         for (n, line) in text.lines().enumerate().filter(|l| !l.1.trim().is_empty()) {

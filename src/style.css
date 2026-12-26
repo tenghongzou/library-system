@@ -32,5 +32,6 @@ nav{display:flex;flex-wrap:wrap;align-items:center;gap:4px 20px}header .wrap{gap
 textarea{resize:vertical}.code,.marcview{font:14px/1.6 Consolas,ui-monospace,"Noto Sans Mono CJK TC","Microsoft JhengHei",monospace!important}.marcview{white-space:pre-wrap;overflow-wrap:anywhere}
 details{margin:16px 0}summary{cursor:pointer}.plainlist{list-style:none;padding:0}.plainlist li{padding:8px 0;border-bottom:1px solid var(--line)}
 .name{display:grid;grid-template-columns:120px 1fr;gap:4px 8px;margin:8px 0}.name small{grid-column:2}.name small:empty{display:none}.names .meta{margin:4px 0}
+.inline{display:flex;gap:8px;align-items:center}.inline input{max-width:90px}.rules input{max-width:90px;padding:5px 8px!important}.pre{white-space:pre-wrap}
 .time{white-space:nowrap;font-variant-numeric:tabular-nums}
 @media(max-width:720px){.cols{grid-template-columns:minmax(0,1fr)}aside{order:2}}

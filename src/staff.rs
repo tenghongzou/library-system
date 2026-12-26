@@ -12,11 +12,11 @@ use serde::Deserialize;
 use std::{net::{IpAddr, SocketAddr}, sync::Arc};
 
 /// `__Host-` 前綴讓瀏覽器強制要求 HTTPS（本機位址除外），也不接受子網域設定的同名 cookie
-const COOKIE: &str = "__Host-session";
+pub const COOKIE: &str = "__Host-session";
 const COOKIE_ATTR: &str = "Path=/; Secure; HttpOnly; SameSite=Strict";
 
 #[derive(Clone, Copy)]
-pub struct Ip(Option<IpAddr>);
+pub struct Ip(pub Option<IpAddr>);
 
 /// 反向代理在本機時，採用它附加在最後面的來源位址；前面幾段可由使用者偽造，不採用
 fn client_ip(peer: Option<IpAddr>, h: &HeaderMap) -> Option<IpAddr> {
@@ -52,8 +52,8 @@ pub async fn gate(mut req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
-pub fn cookie(h: &HeaderMap) -> Option<&str> {
-    h.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(';')).find_map(|c| c.trim().strip_prefix(COOKIE)?.strip_prefix('='))
+pub fn cookie<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    h.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(';')).find_map(|c| c.trim().strip_prefix(name)?.strip_prefix('='))
 }
 
 #[derive(Clone)]
@@ -70,7 +70,7 @@ pub async fn guard(State(g): State<Guard>, Extension(ip): Extension<Ip>, mut req
         Some(to) => Redirect::to(to).into_response(),
         None => Fail(code, msg.into()).into_response(),
     };
-    let me = match cookie(req.headers()) {
+    let me = match cookie(req.headers(), COOKIE) {
         Some(t) => match auth::session(&g.app.pool, t, ip.0).await {
             Ok(m) => m,
             Err(e) => return Fail::from(e).into_response(),
@@ -103,9 +103,9 @@ pub type User = Extension<Arc<Me>>;
 pub fn page(me: &Me, title: &str, body: Markup) -> Markup {
     layout(title, html! {
         @if !me.must_change {
-            @if me.has(CIRC) { a href="/desk" { "流通櫃檯" } }
+            @if me.has(CIRC) { a href="/desk" { "流通櫃檯" } a href="/patrons" { "讀者" } a href="/holds" { "預約" } }
             @if me.has(CATALOG) { a href="/catalog" { "編目" } a href="/authority" { "權威" } }
-            @if me.has(ADMIN) { a href="/staff" { "館員帳號" } }
+            @if me.has(ADMIN) { a href="/staff" { "館員帳號" } a href="/rules" { "規則" } a href="/terminals" { "自助機" } a href="/targets" { "外館" } }
             @if me.has(AUDIT) { a href="/audit" { "稽核紀錄" } }
         }
         a href="/account" { (me.name) }
@@ -130,7 +130,7 @@ fn login_page(error: Option<&str>) -> Markup {
 }
 
 pub async fn login_form(State(a): S, Extension(ip): Extension<Ip>, h: HeaderMap) -> Result<Response, Fail> {
-    if let Some(t) = cookie(&h) && let Some(me) = auth::session(&a.pool, t, ip.0).await? {
+    if let Some(t) = cookie(&h, COOKIE) && let Some(me) = auth::session(&a.pool, t, ip.0).await? {
         return Ok(Redirect::to(start(&me)).into_response());
     }
     Ok(login_page(None).into_response())
@@ -336,7 +336,7 @@ pub async fn audit(State(a): S, Extension(me): User, Query(f): Query<Filter>) ->
     };
     // 不快取執行計畫：條件組合不同，該用的索引也不同
     let rows = c.query(
-        "SELECT a.id, a.at AT TIME ZONE 'Asia/Taipei', u.username, host(a.ip), a.action, a.target, a.detail FROM audit a LEFT JOIN staff u ON u.id = a.staff_id
+        "SELECT a.id, a.at AT TIME ZONE 'Asia/Taipei', u.username, host(a.ip), a.action, a.target, a.detail, a.via FROM audit a LEFT JOIN staff u ON u.id = a.staff_id
          WHERE a.id < $1 AND ($2::bigint IS NULL OR a.staff_id = $2) AND ($3::text IS NULL OR a.action = $3) AND ($4::text IS NULL OR a.target = $4) ORDER BY a.id DESC LIMIT 51",
         &[&f.before.unwrap_or(i64::MAX), &id, &action, &target]).await?;
     let name = |k: &str| ACTIONS.iter().find(|x| x.0 == k).map_or(k.to_string(), |x| x.1.to_string());
@@ -353,7 +353,7 @@ pub async fn audit(State(a): S, Extension(me): User, Query(f): Query<Filter>) ->
                 thead { tr { th { "時間" } th { "館員" } th { "動作" } th { "對象" } th { "內容" } th { "來源位址" } } }
                 tbody { @for r in rows.iter().take(50) { @let act: &str = r.get(4); tr {
                     td.time { (r.get::<_, chrono::NaiveDateTime>(1).format("%Y-%m-%d %H:%M:%S")) }
-                    td { (r.get::<_, Option<String>>(2).unwrap_or_else(|| if act == "login_fail" { "—" } else { "主機指令" }.into())) }
+                    td { (r.get::<_, Option<String>>(2).or(r.get(7)).unwrap_or_else(|| match act { "login_fail" => "—", "hold_expire" => "系統", _ => "主機指令" }.into())) }
                     td { (name(act)) } td { (r.get::<_, String>(5)) } td { (r.get::<_, String>(6)) } td { (r.get::<_, Option<String>>(3).unwrap_or_default()) }
                 } } }
             } }
@@ -403,6 +403,9 @@ mod tests {
             ("POST", "/api/circ/renew", CIRC, r#"{"barcode":"-"}"#), ("GET", "/api/circ/patrons/-", CIRC, ""),
             ("GET", "/staff", ADMIN, ""), ("POST", "/staff", ADMIN, "username=!"), ("GET", "/staff/999", ADMIN, ""), ("POST", "/staff/999", ADMIN, "name=x&branch=1"), ("POST", "/staff/999/reset", ADMIN, ""),
             ("GET", "/audit", AUDIT, ""),
+            ("GET", "/patrons", CIRC, ""), ("GET", "/patrons/new", CIRC, ""), ("POST", "/patrons/new", CIRC, "card="), ("GET", "/patrons/1", CIRC, ""), ("POST", "/patrons/1", CIRC, "card="), ("POST", "/patrons/1/settle", CIRC, "amount=x"), ("POST", "/patrons/999/reset", CIRC, ""), ("GET", "/holds", CIRC, ""),
+            ("GET", "/rules", ADMIN, ""), ("POST", "/rules", ADMIN, "a=x"), ("GET", "/terminals", ADMIN, ""), ("POST", "/terminals", ADMIN, "username="), ("POST", "/terminals/99", ADMIN, "what=toggle"), ("GET", "/targets", ADMIN, ""), ("POST", "/targets", ADMIN, "name="),
+            ("GET", "/catalog/external", CATALOG, ""), ("POST", "/catalog/external", CATALOG, "text=x"),
             ("GET", "/catalog", CATALOG, ""), ("GET", "/catalog/new", CATALOG, ""), ("POST", "/catalog/new", CATALOG, "title="), ("GET", "/catalog/1", CATALOG, ""), ("POST", "/catalog/1", CATALOG, "text=x"),
             ("POST", "/catalog/999/delete", CATALOG, ""), ("POST", "/catalog/999/restore", CATALOG, ""), ("POST", "/catalog/1/items", CATALOG, "barcodes="), ("GET", "/items/1", CATALOG, ""), ("POST", "/items/1", CATALOG, "barcode="),
             ("GET", "/api/authority?q=a", CATALOG, ""), ("GET", "/authority", CATALOG, ""), ("GET", "/authority/new", CATALOG, ""), ("POST", "/authority/new", CATALOG, "kind=1"), ("GET", "/authority/999", CATALOG, ""), ("POST", "/authority/999", CATALOG, "kind=1"), ("POST", "/authority/999/delete", CATALOG, ""),

@@ -115,6 +115,13 @@ fn attr(e: &BytesStart<'_>, name: &str) -> Result<String> {
     Ok(a.normalized_value(quick_xml::XmlVersion::Implicit1_0)?.into_owned())
 }
 
+/// 解析單筆 MARCXML
+pub fn marc_from_xml(xml: &[u8]) -> Result<Marc> {
+    let mut found = None;
+    read_xml(xml, |r| { if let Raw::Xml(m) = r { found = Some(m) }; false })?;
+    found.context("XML 裡沒有 MARC 紀錄")?
+}
+
 /// 逐筆讀出 MARCXML 的 record，不把整個檔案載入記憶體
 fn read_xml(r: impl BufRead, mut send: impl FnMut(Raw) -> bool) -> Result<()> {
     let mut x = quick_xml::Reader::from_reader(r);

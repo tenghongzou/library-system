@@ -1,4 +1,7 @@
 const $ = id => document.getElementById(id), f = $('f');
+const next = d => !d.next ? `已歸還，送回${d.home_branch}`
+  : d.next.status === 'ready' ? `放到預約架，保留給 ${d.next.patron}（${d.next.card}）`
+  : d.next.status === 'transfer' ? `有讀者預約，請送往${d.next.branch}` : `預約已取消，可以上架，館藏地：${d.home_branch}`;
 const act = () => f.elements.act.value;
 f.addEventListener('change', () => { $('cardrow').hidden = act() !== 'checkout'; });
 f.addEventListener('submit', async e => {
@@ -16,7 +19,7 @@ f.addEventListener('submit', async e => {
     const d = await r.json();
     li.className = r.ok && !d.overdue ? 'yes' : 'no';
     msg = !r.ok ? '未完成：' + d.error
-      : a === 'checkin' ? `已歸還「${d.title}」${d.overdue ? '（逾期）' : ''}，送回${d.home_branch}`
+      : a === 'checkin' ? `「${d.title}」${d.overdue ? `逾期歸還，產生費用 ${d.fine} 元；` : ''}` + next(d)
       : `${a === 'renew' ? '已續借' : '已借出'}「${d.title}」，${new Date(d.due_at).toLocaleDateString('zh-TW', { timeZone: 'Asia/Taipei' })} 到期`;
   } catch { li.className = 'no'; msg = '連線失敗，請重新刷一次確認結果'; }
   li.textContent = code + '　' + msg;
