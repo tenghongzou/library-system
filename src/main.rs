@@ -1,5 +1,7 @@
 mod auth;
 mod bench;
+mod catalog;
+mod catalog_page;
 mod circ;
 mod db;
 mod import;
@@ -86,7 +88,7 @@ async fn main() -> Result<()> {
             let r = import::run(&url, &source, files, workers).await?;
             println!("讀取 {} 筆，新增或更新 {} 筆，{:.0} 秒", r.read, r.written, t.elapsed().as_secs_f64());
             for (why, n) in r.rejected {
-                println!("  拒收 {n} 筆：{why}");
+                println!("  未匯入 {n} 筆：{why}");
             }
         }
         Cmd::Reindex { workers, mem_mb } => {
@@ -100,7 +102,7 @@ async fn main() -> Result<()> {
             match auth::bootstrap(&db::pool(&url, 2)?, &username).await {
                 Ok(pw) => println!("帳號：{username}\n臨時密碼：{pw}\n首次登入後會要求更改密碼。"),
                 Err(circ::CircError::Denied(m) | circ::CircError::NotFound(m)) => anyhow::bail!(m),
-                Err(circ::CircError::Internal(m)) => anyhow::bail!(m),
+                Err(circ::CircError::Internal(m) | circ::CircError::Invalid(m)) => anyhow::bail!(m),
             }
         }
         Cmd::Seed { records, items, workers } => bench::seed(&url, records, items, workers).await?,

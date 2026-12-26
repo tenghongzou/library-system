@@ -9,6 +9,8 @@ pub enum CircError {
     /// 讀者看得懂的拒絕原因
     Denied(&'static str),
     NotFound(&'static str),
+    /// 輸入內容有誤，訊息含位置等細節
+    Invalid(String),
     Internal(String),
 }
 impl From<tokio_postgres::Error> for CircError {
@@ -168,6 +170,7 @@ pub(crate) mod tests {
         let pool = db::pool(&url, 16).unwrap();
         pool.get().await.unwrap().batch_execute(
             "INSERT INTO record (id, kind, title, source, control_no) VALUES (1, 1, '紅樓夢', 't', '1'), (2, 4, '某手稿', 't', '2');
+             SELECT setval(pg_get_serial_sequence('record', 'id'), 2);
              INSERT INTO item (record_id, branch_id, kind, status, barcode) SELECT 1, 1, 1, 0, 'B' || g FROM generate_series(1, 40) g;
              INSERT INTO item (record_id, branch_id, kind, status, barcode) VALUES (2, 4, 4, 0, 'M1'), (1, 1, 1, 1, 'R1'), (1, 1, 1, 4, 'X1');
              INSERT INTO patron (type_id, blocked, expires, card_no, name) SELECT 1, false, '2999-01-01', 'P' || g, '讀者' FROM generate_series(1, 40) g;

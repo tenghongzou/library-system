@@ -74,6 +74,12 @@ async fn write(c: &mut Client, source: &str, batch: Vec<Vec<u8>>) -> Result<Repo
         w.as_mut().write(&[&(n as i32), &(s.kind as i16), &s.year, &s.control_no, &s.lang, &s.title, &s.creator, &s.class_no, raw]).await?;
     }
     w.finish().await?;
+    let kept = tx.query_one("SELECT count(*) FROM inc JOIN record r ON r.source = $1 AND r.control_no = inc.control_no WHERE r.edited AND r.marc IS DISTINCT FROM inc.marc", &[&source]).await?.get::<_, i64>(0);
+    if kept > 0 {
+        rep.rejected.insert("本館已修改或刪除，保留本館版本".into(), kept as u64);
+    }
+    // 館藏的類型決定能否外借，書目類型改了要跟著改；刻意設成不同類型的（例如書附光碟）不動
+    tx.execute("UPDATE item i SET kind = inc.kind FROM inc JOIN record r ON r.source = $1 AND r.control_no = inc.control_no WHERE i.record_id = r.id AND i.kind = r.kind AND r.kind <> inc.kind AND NOT r.edited", &[&source]).await?;
     // 內容沒變的不更新，重跑同一檔案時不會產生死列與多餘的索引工作
     rep.written = tx.execute(
         "WITH up AS (
@@ -81,7 +87,7 @@ async fn write(c: &mut Client, source: &str, batch: Vec<Vec<u8>>) -> Result<Repo
            SELECT kind, year, $1, control_no, lang, title, creator, class_no, marc FROM inc ORDER BY n
            ON CONFLICT (source, control_no) DO UPDATE SET kind = excluded.kind, year = excluded.year, lang = excluded.lang, title = excluded.title,
              creator = excluded.creator, class_no = excluded.class_no, marc = excluded.marc, deleted = false, updated_at = now()
-           WHERE record.marc IS DISTINCT FROM excluded.marc OR record.deleted
+           WHERE NOT record.edited AND (record.marc IS DISTINCT FROM excluded.marc OR record.deleted)
            RETURNING id)
          INSERT INTO index_queue (record_id) SELECT id FROM up ORDER BY id
          ON CONFLICT (record_id) DO UPDATE SET token = excluded.token", &[&source]).await?;

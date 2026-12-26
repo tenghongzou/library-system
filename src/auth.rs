@@ -7,13 +7,15 @@ use std::{net::IpAddr, sync::OnceLock};
 use tokio::sync::Semaphore;
 
 pub const CIRC: &str = "circ";
+pub const CATALOG: &str = "catalog";
 pub const AUDIT: &str = "audit";
 pub const ADMIN: &str = "admin";
 /// 新增角色時，資料庫 staff.roles 的檢查條件也要一起改
-pub const ROLES: [(&str, &str); 3] = [(CIRC, "流通"), (AUDIT, "稽核"), (ADMIN, "帳號管理")];
+pub const ROLES: [(&str, &str); 4] = [(CIRC, "流通"), (CATALOG, "編目"), (AUDIT, "稽核"), (ADMIN, "帳號管理")];
 
-pub const ACTIONS: [(&str, &str); 12] = [
+pub const ACTIONS: [(&str, &str); 18] = [
     ("checkout", "借書"), ("checkin", "還書"), ("renew", "續借"), ("patron_view", "查閱讀者"),
+    ("record_add", "新增書目"), ("record_edit", "修改書目"), ("record_delete", "刪除書目"), ("record_restore", "還原書目"), ("item_add", "新增館藏"), ("item_edit", "修改館藏"),
     ("login", "登入"), ("login_fail", "登入失敗"), ("logout", "登出"), ("denied", "權限不足"),
     ("password", "更改密碼"), ("staff_add", "新增帳號"), ("staff_edit", "修改帳號"), ("staff_reset", "重設密碼"),
 ];

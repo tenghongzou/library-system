@@ -1,5 +1,5 @@
 //! 館員用的頁面：登入、改密碼、帳號管理、稽核查詢，以及檢查登入與權限的中介層。
-use crate::{auth::{self, ACTIONS, ADMIN, AUDIT, Account, CIRC, Me, ROLES}, circ::CircError, web::{App, Fail, S, encode, layout}};
+use crate::{auth::{self, ACTIONS, ADMIN, AUDIT, Account, CATALOG, CIRC, Me, ROLES}, circ::CircError, web::{App, Fail, S, encode, layout}};
 use axum::{
     Extension, Form, Json,
     extract::{ConnectInfo, Path, Query, Request, State},
@@ -52,7 +52,7 @@ pub async fn gate(mut req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
-fn cookie(h: &HeaderMap) -> Option<&str> {
+pub fn cookie(h: &HeaderMap) -> Option<&str> {
     h.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(';')).find_map(|c| c.trim().strip_prefix(COOKIE)?.strip_prefix('='))
 }
 
@@ -104,6 +104,7 @@ pub fn page(me: &Me, title: &str, body: Markup) -> Markup {
     layout(title, html! {
         @if !me.must_change {
             @if me.has(CIRC) { a href="/desk" { "流通櫃檯" } }
+            @if me.has(CATALOG) { a href="/catalog" { "編目" } }
             @if me.has(ADMIN) { a href="/staff" { "館員帳號" } }
             @if me.has(AUDIT) { a href="/audit" { "稽核紀錄" } }
         }
@@ -113,7 +114,7 @@ pub fn page(me: &Me, title: &str, body: Markup) -> Markup {
 }
 
 fn start(me: &Me) -> &'static str {
-    if me.must_change { "/account" } else if me.has(CIRC) { "/desk" } else if me.has(ADMIN) { "/staff" } else if me.has(AUDIT) { "/audit" } else { "/account" }
+    if me.must_change { "/account" } else if me.has(CIRC) { "/desk" } else if me.has(CATALOG) { "/catalog" } else if me.has(ADMIN) { "/staff" } else if me.has(AUDIT) { "/audit" } else { "/account" }
 }
 
 fn login_page(error: Option<&str>) -> Markup {
@@ -169,7 +170,7 @@ fn account_page(me: &Me, msg: Option<Result<&str, &str>>) -> Markup {
     })
 }
 
-fn notice(msg: Option<Result<&str, &str>>) -> Markup {
+pub fn notice(msg: Option<Result<&str, &str>>) -> Markup {
     html! { @match msg { Some(Ok(m)) => p.yes role="status" { (m) }, Some(Err(m)) => p.no role="alert" { (m) }, None => {} } }
 }
 
@@ -208,8 +209,8 @@ fn account_from(raw: Vec<(String, String)>) -> Account {
     a
 }
 
-type Branches = Vec<(i16, String)>;
-async fn branches(a: &App) -> Result<Branches, Fail> {
+pub type Branches = Vec<(i16, String)>;
+pub async fn branches(a: &App) -> Result<Branches, Fail> {
     Ok(a.pool.get().await?.query("SELECT id, name FROM branch ORDER BY id", &[]).await?.iter().map(|r| (r.get(0), r.get(1))).collect())
 }
 
@@ -344,7 +345,7 @@ pub async fn audit(State(a): S, Extension(me): User, Query(f): Query<Filter>) ->
         form.filter action="/audit" {
             div { label for="staff" { "館員帳號" } input #staff name="staff" value=(f.staff) autocapitalize="none"; }
             div { label for="action" { "動作" } select #action name="action" { option value="" { "全部" } @for (k, n) in ACTIONS { option value=(k) selected[f.action == k] { (n) } } } }
-            div { label for="target" { "對象（條碼、借書證號或帳號）" } input #target name="target" value=(f.target); }
+            div { label for="target" { "對象（條碼、書目編號、借書證號或帳號）" } input #target name="target" value=(f.target); }
             button { "查詢" }
         }
         @if rows.is_empty() { p { "沒有符合的紀錄。" } } @else {
@@ -391,7 +392,7 @@ mod tests {
 
         // 每種權限各一個帳號，外加一個什麼權限都沒有的
         let mut who = vec![];
-        for role in [CIRC, AUDIT, ADMIN, "none"] {
+        for role in [CIRC, CATALOG, AUDIT, ADMIN, "none"] {
             let a = Account { username: format!("u-{role}"), name: "測試".into(), branch: 1, roles: if role == "none" { vec![] } else { vec![role.into()] }, disabled: false };
             let pw = auth::add(&p, &By::default(), &a).await.unwrap();
             who.push((role, auth::login(&p, &a.username, pw, None).await.unwrap().unwrap()));
@@ -402,6 +403,8 @@ mod tests {
             ("POST", "/api/circ/renew", CIRC, r#"{"barcode":"-"}"#), ("GET", "/api/circ/patrons/-", CIRC, ""),
             ("GET", "/staff", ADMIN, ""), ("POST", "/staff", ADMIN, "username=!"), ("GET", "/staff/999", ADMIN, ""), ("POST", "/staff/999", ADMIN, "name=x&branch=1"), ("POST", "/staff/999/reset", ADMIN, ""),
             ("GET", "/audit", AUDIT, ""),
+            ("GET", "/catalog", CATALOG, ""), ("GET", "/catalog/new", CATALOG, ""), ("POST", "/catalog/new", CATALOG, "title="), ("GET", "/catalog/1", CATALOG, ""), ("POST", "/catalog/1", CATALOG, "text=x"),
+            ("POST", "/catalog/999/delete", CATALOG, ""), ("POST", "/catalog/999/restore", CATALOG, ""), ("POST", "/catalog/1/items", CATALOG, "barcodes="), ("GET", "/items/1", CATALOG, ""), ("POST", "/items/1", CATALOG, "barcode="),
         ];
         for (m, path, _, body) in routes {
             let api = path.starts_with("/api");
@@ -424,7 +427,7 @@ mod tests {
             }
         }
         let n: i64 = p.get().await.unwrap().query_one("SELECT count(*) FROM audit WHERE action = 'denied'", &[]).await.unwrap().get(0);
-        assert_eq!(n as usize, routes.len() * 3, "每次權限不足都要留下紀錄");
+        assert_eq!(n as usize, routes.len() * 4, "每次權限不足都要留下紀錄");
 
         // 其他網站送來的請求，就算帶著有效登入也要擋下
         let t = Some(who[0].1.as_str());

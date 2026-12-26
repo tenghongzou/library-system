@@ -111,7 +111,91 @@ impl Marc {
     pub fn all<'a>(&'a self, tags: &'a [&str]) -> impl Iterator<Item = &'a Field> {
         self.fields.iter().filter(move |f| tags.contains(&f.tag.as_str()))
     }
-    fn control(&self, tag: &str) -> Option<&str> {
+    /// 輸出 ISO 2709，一律 UTF-8。標頭中的長度與位置由程式計算
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        ensure!(self.leader.len() == 24 && self.leader.is_ascii(), "標頭必須是 24 個英數字元");
+        let clean = |s: &str| s.chars().filter(|c| !c.is_control()).collect::<String>();
+        let (mut dir, mut data) = (String::new(), Vec::new());
+        for f in &self.fields {
+            let from = data.len();
+            if f.tag.starts_with("00") {
+                data.extend(clean(f.subs.first().map_or("", |s| &s.1)).bytes());
+            } else {
+                data.extend(clean(&f.ind).bytes());
+                for (c, v) in &f.subs {
+                    data.push(SUBFIELD);
+                    data.extend(clean(&format!("{c}{v}")).bytes());
+                }
+            }
+            data.push(END_OF_FIELD);
+            let len = data.len() - from;
+            ensure!(len <= 9999, "欄位 {} 太長，MARC 單一欄位上限約 3,300 個中文字", f.tag);
+            dir += &format!("{}{len:04}{from:05}", f.tag);
+        }
+        let base = 24 + dir.len() + 1;
+        let total = base + data.len() + 1;
+        ensure!(total <= 99_999, "整筆書目太長，超過 MARC 的上限 99,999 位元組");
+        let l = &self.leader;
+        let mut out = format!("{total:05}{}a22{base:05}{}4500{dir}\u{1e}", &l[5..9], &l[17..20]).into_bytes();
+        out.extend(data);
+        out.push(END_OF_RECORD);
+        Ok(out)
+    }
+
+    /// 給人編輯的格式，一行一個欄位：`245 10 $a書名 /$c作者`。
+    /// 空白指標寫成 `#`，內容裡的錢字號寫成 `{dollar}`（與 MarcEdit 相同）
+    pub fn to_text(&self) -> String {
+        let one_line = |s: &str| s.replace(|c: char| c.is_control(), "").replace('$', "{dollar}");
+        let mut o = format!("LDR {}", self.leader);
+        for f in &self.fields {
+            o += &format!("\n{} ", f.tag);
+            if f.tag.starts_with("00") {
+                o += &f.subs.first().map_or(String::new(), |s| s.1.replace(|c: char| c.is_control(), ""));
+            } else {
+                o += &f.ind.replace(' ', "#");
+                o.push(' ');
+                f.subs.iter().for_each(|(c, v)| o += &format!("${c}{}", one_line(v)));
+            }
+        }
+        o
+    }
+
+    pub fn from_text(text: &str) -> Result<Marc> {
+        let (mut leader, mut fields) = (None, vec![]);
+        for (n, line) in text.lines().enumerate().filter(|l| !l.1.trim().is_empty()) {
+            let n = n + 1;
+            let (tag, rest) = (line.get(..3).unwrap_or_default(), line.get(4..).unwrap_or_default());
+            ensure!(tag.bytes().all(|b| b.is_ascii_alphanumeric()) && tag.len() == 3 && line.as_bytes().get(3) == Some(&b' '), "第 {n} 行：開頭要是三碼欄位號和一個空格");
+            if tag == "LDR" {
+                ensure!(leader.is_none(), "第 {n} 行：LDR 只能有一行");
+                ensure!(rest.len() == 24 && rest.bytes().all(|b| (0x20..0x7F).contains(&b)), "第 {n} 行：LDR 要剛好 24 個字元，目前 {} 個", rest.chars().count());
+                leader = Some(rest.to_string());
+            } else if tag.starts_with("00") {
+                ensure!(!rest.trim().is_empty(), "第 {n} 行：欄位 {tag} 沒有內容");
+                ensure!(tag != "008" || rest.chars().count() == 40, "第 {n} 行：008 要剛好 40 個字元，目前 {} 個", rest.chars().count());
+                fields.push(Field { tag: tag.into(), ind: String::new(), subs: vec![('\0', rest.into())] });
+            } else {
+                let ok = |b: &u8| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'#';
+                ensure!(rest.len() > 4 && rest.as_bytes()[..2].iter().all(ok) && rest[2..].starts_with(" $"), "第 {n} 行：格式應為「{tag} 指標 $a內容」，兩個指標沒有值時寫 ##");
+                let mut subs = vec![];
+                for p in rest[4..].split('$') {
+                    let mut cs = p.chars();
+                    let code = cs.next().filter(|c| c.is_ascii_graphic());
+                    let Some(code) = code else { bail!("第 {n} 行：$ 後面要接分欄代碼；內容中的錢字號請寫成 {{dollar}}") };
+                    subs.push((code, cs.as_str().replace("{dollar}", "$")));
+                }
+                fields.push(Field { tag: tag.into(), ind: rest[..2].replace('#', " "), subs });
+            }
+        }
+        let count = |f: fn(&str) -> bool| fields.iter().filter(|x| f(&x.tag)).count();
+        ensure!(count(|t| t == "245") == 1, "必須有一個 245（題名）欄位");
+        ensure!(fields.iter().any(|f| f.tag == "245" && f.get('a').is_some_and(|a| !a.trim().is_empty())), "245 的 $a（題名）不能空白");
+        ensure!(count(|t| t.starts_with('1')) <= 1, "1XX（主要著者）最多只能有一個，其他人請放 7XX");
+        ensure!(count(|t| t == "001") <= 1 && count(|t| t == "008") <= 1, "001 和 008 都只能有一個");
+        Ok(Marc { leader: leader.ok_or_else(|| anyhow::anyhow!("缺少 LDR（標頭）"))?, fields })
+    }
+
+    pub fn control(&self, tag: &str) -> Option<&str> {
         self.fields.iter().find(|f| f.tag == tag).and_then(|f| f.subs.first()).map(|s| s.1.as_str())
     }
     /// 該欄位的原文（非羅馬字）寫法，放在以 $6 連結的 880 欄位
@@ -172,6 +256,75 @@ impl Marc {
             },
         })
     }
+}
+
+/// 簡易編目表單的內容
+#[derive(Default, Clone, Debug)]
+pub struct Draft {
+    pub kind: i16,
+    pub title: String,
+    pub creator: String,
+    /// 著者是機關團體而不是個人
+    pub corporate: bool,
+    pub publisher: String,
+    pub year: Option<i16>,
+    pub lang: String,
+    /// ISBN 或 ISSN
+    pub number: String,
+    pub extent: String,
+    pub class_no: String,
+    pub subjects: Vec<String>,
+    pub summary: String,
+}
+
+impl Draft {
+    pub fn to_marc(&self, control_no: &str) -> Marc {
+        let kind = KINDS.get(self.kind as usize).map_or(Kind::Other, |k| k.0);
+        let code = match kind {
+            Kind::Book => "am ", Kind::Serial => "as ", Kind::Map => "em ", Kind::Manuscript => "tm ", Kind::Score => "cm ", Kind::Audio => "jm ",
+            Kind::Video => "gm ", Kind::Photo => "km ", Kind::Electronic => "mm ", Kind::Archive => "pca", Kind::Other => "rm ",
+        };
+        let year = self.year.map(|y| format!("{y:04}"));
+        let y = year.as_deref().unwrap_or("uuuu");
+        let dates = match (kind, &year) { (Kind::Serial, _) => format!("c{y}9999"), (_, Some(_)) => format!("s{y}    "), _ => "nuuuuuuuu".into() };
+        let lang = if self.lang.len() == 3 { &self.lang } else { "und" };
+        let f008 = format!("{}{dates}xx {}{lang} d", taipei_now().format("%y%m%d"), "|".repeat(17));
+        let mut fields: Vec<Field> = [("001", control_no.to_string()), ("008", f008)].map(|(t, v)| Field { tag: t.into(), ind: String::new(), subs: vec![('\0', v)] }).into();
+        let mut add = |tag: &str, ind: &str, subs: &[(char, &str)]| {
+            let subs: Vec<_> = subs.iter().filter(|s| !s.1.trim().is_empty()).map(|s| (s.0, s.1.trim().to_string())).collect();
+            if !subs.is_empty() {
+                fields.push(Field { tag: tag.into(), ind: ind.into(), subs });
+            }
+        };
+        add(if normalize_id(&self.number).len() == 8 { "022" } else { "020" }, "  ", &[('a', &self.number)]);
+        add("084", "  ", &[('a', &self.class_no)]);
+        if self.corporate { add("110", "2 ", &[('a', &self.creator)]) } else { add("100", "1 ", &[('a', &self.creator)]) }
+        add("245", if self.creator.trim().is_empty() { "00" } else { "10" }, &[('a', &self.title)]);
+        add("264", " 1", &[('b', &self.publisher), ('c', year.as_deref().unwrap_or_default())]);
+        add("300", "  ", &[('a', &self.extent)]);
+        add("520", "  ", &[('a', &self.summary)]);
+        self.subjects.iter().for_each(|s| add("650", " 4", &[('a', s)]));
+        Marc { leader: format!("00000n{code}a22000007  4500"), fields }
+    }
+}
+
+/// ISBN-10、ISBN-13 或 ISSN 的檢查碼是否正確
+pub fn valid_number(s: &str) -> bool {
+    let id = normalize_id(s);
+    let last = id.len().saturating_sub(1);
+    let d: Option<Vec<u32>> = id.char_indices().map(|(i, c)| if c == 'x' && i == last { Some(10) } else { c.to_digit(10) }).collect();
+    let Some(d) = d else { return false };
+    let weighted = |n: u32| d.iter().zip((1..=n).rev()).map(|(a, b)| a * b).sum::<u32>();
+    match d.len() {
+        8 => weighted(8) % 11 == 0,
+        10 => weighted(10) % 11 == 0,
+        13 => id.starts_with("97") && !id.ends_with('x') && d.iter().enumerate().map(|(i, x)| x * if i % 2 == 0 { 1 } else { 3 }).sum::<u32>() % 10 == 0,
+        _ => false,
+    }
+}
+
+pub fn taipei_now() -> chrono::DateTime<chrono::FixedOffset> {
+    chrono::Utc::now().with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap())
 }
 
 fn plausible_year(s: &str) -> Option<i16> {
@@ -248,6 +401,81 @@ pub mod tests {
         assert_eq!(s.extra.titles, ["Hong lou meng"]);
         assert_eq!(s.extra.ids, ["9789570800012"]);
         assert_eq!(s.extra.subjects, ["Chinese fiction History"]);
+    }
+
+    #[test]
+    fn 文字格式來回轉換不失真() {
+        let raw = build("am a", &[("001", " 12 "), ("008", "850101s1984    ch            000 0 chi  "), ("020", "  $a0198526636$c"), ("245", "10$a書名 /$c某人")]);
+        let mut m = Marc::parse(&raw).unwrap();
+        m.fields[2].subs[1].1 = "$20 {x}".into();
+        let t = m.to_text();
+        assert!(t.contains("\n020 ## $a0198526636$c{dollar}20 {x}\n245 10 $a書名 /$c某人"), "{t}");
+        let back = Marc::from_text(&t).unwrap();
+        assert_eq!(back.to_text(), t);
+        assert_eq!(Marc::parse(&back.to_bytes().unwrap()).unwrap().fields[2].get('c'), Some("$20 {x}"));
+        // 沒改過內容的紀錄，輸出要與原檔完全相同
+        assert_eq!(Marc::parse(&raw).unwrap().to_bytes().unwrap(), raw);
+    }
+
+    /// 用真實資料檢查：`LIBRARY_MRC=檔案.mrc.gz cargo test --release 真實 -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn 真實紀錄轉文字再轉回不失真() {
+        use std::io::{BufRead, BufReader};
+        let f = std::fs::File::open(std::env::var("LIBRARY_MRC").unwrap()).unwrap();
+        let mut r = BufReader::new(flate2::read::MultiGzDecoder::new(f));
+        let (mut n, mut why) = (0, std::collections::BTreeMap::<String, (u32, String)>::new());
+        loop {
+            let mut raw = vec![];
+            if r.read_until(END_OF_RECORD, &mut raw).unwrap_or(0) == 0 || n == 200_000 { break }
+            let Ok(m) = Marc::parse(&raw) else { continue };
+            n += 1;
+            let show = |m: &Marc| format!("{:?}", m.fields);
+            let r = match Marc::from_text(&m.to_text()) {
+                Err(e) => e.to_string().split_once('：').map_or(e.to_string(), |x| x.1.chars().take(30).collect()),
+                Ok(b) if show(&b) != show(&m) => "內容改變".into(),
+                Ok(b) => match b.to_bytes() { Err(e) => e.to_string(), Ok(x) if show(&Marc::parse(&x).unwrap()) != show(&m) => "位元組改變".into(), Ok(_) => continue },
+            };
+            why.entry(r).or_insert((0, m.to_text())).0 += 1;
+        }
+        println!("檢查 {n} 筆");
+        why.iter().for_each(|(k, (c, t))| println!("{c} 筆 {k}\n{t}\n"));
+        assert!(n > 0 && !why.keys().any(|k| k.ends_with("改變")));
+    }
+
+    #[test]
+    fn 文字格式錯誤要指出行號() {
+        let ok = "LDR 00000nam a2200000 a 4500\n245 10 $a書名";
+        assert!(Marc::from_text(ok).is_ok());
+        for (bad, why) in [
+            ("", "245"), ("245 10 $a書名", "LDR"), ("LDR 123\n245 10 $a書名", "第 1 行"), ("書名", "第 1 行"),
+            (&format!("{ok}\n\n650 $a少了指標"), "第 4 行"), (&format!("{ok}\n020 ## $a1$ 20"), "dollar"), (&format!("{ok}\n245 10 $a第二個"), "245"),
+            (&format!("{ok}\n008 太短"), "40"), (&format!("{ok}\n100 1# $a甲\n110 2# $a乙"), "1XX"), ("LDR 00000nam a2200000 a 4500\n245 10 $a ", "空白"),
+        ] {
+            let e = Marc::from_text(bad).unwrap_err().to_string();
+            assert!(e.contains(why), "{bad:?} → {e}");
+        }
+        let long = Marc::from_text(&format!("{ok}\n520 ## $a{}", "長".repeat(4000))).unwrap();
+        assert!(long.to_bytes().unwrap_err().to_string().contains("520"));
+    }
+
+    #[test]
+    fn 簡易表單產生的紀錄可完整讀回() {
+        for (k, _) in KINDS {
+            let d = Draft { kind: k as i16, title: "臺北$舊照".into(), creator: "王大明".into(), year: Some(1935), lang: "chi".into(), number: "978-957-08-0001-2".into(), class_no: "733".into(), subjects: vec!["臺北".into(), " ".into()], ..Default::default() };
+            let m = d.to_marc("L1");
+            assert_eq!(m.control("008").unwrap().len(), 40);
+            Marc::from_text(&m.to_text()).unwrap();
+            let s = Marc::parse(&m.to_bytes().unwrap()).unwrap().summary().unwrap();
+            assert_eq!((s.kind, s.title.as_str(), s.creator.as_deref(), s.year, s.lang.as_deref(), s.class_no.as_deref()), (k, "臺北$舊照", Some("王大明"), Some(1935), Some("chi"), Some("733")));
+            assert_eq!(s.extra.subjects, ["臺北"]);
+        }
+    }
+
+    #[test]
+    fn 號碼檢查碼() {
+        for ok in ["978-957-08-0001-2", "0-19-852663-6", "080442957X", "0378-5955", "2434-561X"] { assert!(valid_number(ok), "{ok}"); }
+        for bad in ["978-957-08-0001-3", "0198526637", "0378-5954", "123", "", "X123456789", "書"] { assert!(!valid_number(bad), "{bad}"); }
     }
 
     #[test]

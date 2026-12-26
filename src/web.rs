@@ -1,10 +1,10 @@
 //! 公開查詢網站（OPAC）、流通櫃檯與 JSON API。
-use crate::{auth, circ::{self, CircError}, db, index::{Engine, Found, MAX_PAGE, PAGE, Params}, marc::{Marc, kind_name}, staff::{self, Guard, User}};
+use crate::{auth, catalog_page as cat, circ::{self, CircError}, db, index::{Engine, Found, MAX_PAGE, PAGE, Params}, marc::{Marc, kind_name}, staff::{self, Guard, User}};
 use anyhow::Result;
 use axum::{
     Extension, Json, Router,
     extract::{Path, Query, State},
-    http::{StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     middleware,
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -34,6 +34,7 @@ impl From<CircError> for Fail {
         match e {
             CircError::Denied(m) => Fail(StatusCode::CONFLICT, m.into()),
             CircError::NotFound(m) => Fail(StatusCode::NOT_FOUND, m.into()),
+            CircError::Invalid(m) => Fail(StatusCode::UNPROCESSABLE_ENTITY, m),
             CircError::Internal(m) => m.into(),
         }
     }
@@ -105,6 +106,14 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/staff", get(staff::list).post(staff::add))
         .route("/staff/{id}", get(staff::edit_form).post(staff::edit))
         .route("/staff/{id}/reset", post(staff::reset)), Some(auth::ADMIN), false);
+    let catalog = need(Router::new()
+        .route("/catalog", get(cat::home))
+        .route("/catalog/new", get(cat::new_form).post(cat::create))
+        .route("/catalog/{id}", get(cat::record).post(cat::save))
+        .route("/catalog/{id}/delete", post(cat::delete))
+        .route("/catalog/{id}/restore", post(cat::restore))
+        .route("/catalog/{id}/items", post(cat::add_items))
+        .route("/items/{id}", get(cat::item).post(cat::save_item)), Some(auth::CATALOG), false);
     let audit = need(Router::new().route("/audit", get(staff::audit)), Some(auth::AUDIT), false);
     let own = need(Router::new().route("/account", get(staff::account).post(staff::change)).route("/logout", post(staff::logout)), None, false);
     Router::new()
@@ -114,7 +123,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/search", get(api_search))
         .route("/api/record/{id}/marc", get(raw_marc))
         .route("/healthz", get(health))
-        .merge(api).merge(desk).merge(admin).merge(audit).merge(own)
+        .merge(api).merge(desk).merge(catalog).merge(admin).merge(audit).merge(own)
         .layer(middleware::from_fn(staff::gate))
         .layer(middleware::map_response(security_headers))
         .with_state(app)
@@ -138,6 +147,7 @@ fn circ_reply<T: Serialize>(r: Result<T, CircError>) -> Response {
         Ok(v) => return Json(v).into_response(),
         Err(CircError::Denied(m)) => (StatusCode::CONFLICT, m),
         Err(CircError::NotFound(m)) => (StatusCode::NOT_FOUND, m),
+        Err(CircError::Invalid(m)) => return (StatusCode::UNPROCESSABLE_ENTITY, Json(serde_json::json!({ "error": m }))).into_response(),
         Err(CircError::Internal(e)) => {
             tracing::error!("流通失敗：{e}");
             (StatusCode::INTERNAL_SERVER_ERROR, "系統發生錯誤，本次操作沒有完成")
@@ -169,12 +179,12 @@ async fn patron(State(a): S, Extension(me): User, Path(card): Path<String>) -> R
 }
 
 #[derive(Serialize)]
-struct Hit {
-    id: i64,
-    kind: &'static str,
-    title: String,
-    creator: Option<String>,
-    year: Option<i16>,
+pub struct Hit {
+    pub id: i64,
+    pub kind: &'static str,
+    pub title: String,
+    pub creator: Option<String>,
+    pub year: Option<i16>,
     class_no: Option<String>,
     unit_count: i64,
     /// 最多數到 100
@@ -182,7 +192,7 @@ struct Hit {
     available: bool,
 }
 
-async fn find(a: &Arc<App>, p: &Params) -> Result<(Arc<Found>, Vec<Hit>), Fail> {
+pub async fn find(a: &Arc<App>, p: &Params) -> Result<(Arc<Found>, Vec<Hit>), Fail> {
     let (b, q) = (a.clone(), Params { q: p.q.chars().take(200).collect(), ..p.clone() });
     let found = {
         let _slot = a.slots.acquire().await?;
@@ -223,12 +233,12 @@ async fn api_search(State(a): S, Query(raw): Query<Vec<(String, String)>>) -> Re
     Ok(Json(serde_json::json!({ "total": f.total, "kinds": f.kinds, "langs": f.langs, "decades": f.decades, "hits": hits })).into_response())
 }
 
-fn comma(n: i64) -> String {
+pub fn comma(n: i64) -> String {
     let s = n.to_string();
     s.as_bytes().rchunks(3).rev().map(|c| std::str::from_utf8(c).unwrap()).collect::<Vec<_>>().join(",")
 }
 
-fn lang_name(l: &str) -> &str {
+pub fn lang_name(l: &str) -> &str {
     match l {
         "chi" => "中文", "eng" => "英文", "jpn" => "日文", "kor" => "韓文", "fre" => "法文", "ger" => "德文", "spa" => "西班牙文",
         "rus" => "俄文", "ita" => "義大利文", "por" => "葡萄牙文", "lat" => "拉丁文", "ara" => "阿拉伯文", "dut" => "荷蘭文", "pol" => "波蘭文",
@@ -377,7 +387,12 @@ struct After {
     child: i64,
 }
 
-async fn record(State(a): S, Path(id): Path<i64>, Query(after): Query<After>) -> Result<Markup, Fail> {
+async fn record(State(a): S, Path(id): Path<i64>, Query(after): Query<After>, h: HeaderMap) -> Result<Markup, Fail> {
+    // 一般讀者沒有登入 cookie，不會多查資料庫
+    let editor = match staff::cookie(&h) {
+        Some(t) => auth::session(&a.pool, t, None).await?.is_some_and(|m| !m.must_change && m.has(auth::CATALOG)),
+        None => false,
+    };
     let c = a.pool.get().await?;
     let s = c.prepare_cached("SELECT r.kind, r.title, r.creator, r.year, r.lang, r.class_no, r.unit_count, r.marc, p.id, p.title FROM record r LEFT JOIN record p ON p.id = r.parent_id WHERE r.id = $1 AND NOT r.deleted").await?;
     let r = c.query_opt(&s, &[&id]).await?.ok_or(Fail(StatusCode::NOT_FOUND, "查無此書目".into()))?;
@@ -392,6 +407,7 @@ async fn record(State(a): S, Path(id): Path<i64>, Query(after): Query<After>) ->
     Ok(page(&title, html! {
         @if let Some(p) = r.get::<_, Option<i64>>(8) { p { "收錄於 " a href=(format!("/record/{p}")) { (r.get::<_, String>(9)) } } }
         h1 { (title) }
+        @if editor { p { a href=(format!("/catalog/{id}")) { "編輯這筆書目" } } }
         dl {
             dt { "類型" } dd { (kind_name(r.get(0))) }
             @if let Some(x) = r.get::<_, Option<String>>(2) { dt { "作者" } dd { (x) } }
