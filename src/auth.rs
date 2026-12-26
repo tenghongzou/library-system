@@ -8,17 +8,21 @@ use tokio::sync::Semaphore;
 
 pub const CIRC: &str = "circ";
 pub const CATALOG: &str = "catalog";
+/// 採購、期刊與電子資源
+pub const ACQ: &str = "acq";
 pub const AUDIT: &str = "audit";
 pub const ADMIN: &str = "admin";
 /// 新增角色時，資料庫 staff.roles 的檢查條件也要一起改
-pub const ROLES: [(&str, &str); 4] = [(CIRC, "流通"), (CATALOG, "編目"), (AUDIT, "稽核"), (ADMIN, "帳號管理")];
+pub const ROLES: [(&str, &str); 5] = [(CIRC, "流通"), (CATALOG, "編目"), (ACQ, "採訪"), (AUDIT, "稽核"), (ADMIN, "帳號管理")];
 
-pub const ACTIONS: [(&str, &str); 34] = [
+pub const ACTIONS: [(&str, &str); 50] = [
     ("checkout", "借書"), ("checkin", "還書"), ("renew", "續借"), ("patron_view", "查閱讀者"),
     ("record_add", "新增書目"), ("record_edit", "修改書目"), ("record_delete", "刪除書目"), ("record_restore", "還原書目"), ("item_add", "新增館藏"), ("item_edit", "修改館藏"),
     ("auth_add", "新增權威"), ("auth_edit", "修改權威"), ("auth_delete", "刪除權威"),
     ("hold_add", "預約"), ("hold_cancel", "取消預約"), ("hold_expire", "預約逾期"), ("lost", "登記遺失"), ("fee_add", "加收費用"), ("fee_pay", "收款"), ("fee_waive", "減免"),
     ("patron_save", "修改讀者"), ("patron_reset", "重設讀者密碼"), ("rule_edit", "修改規則"), ("terminal_add", "新增自助機"), ("terminal_edit", "修改自助機"), ("target_edit", "修改外館"),
+    ("vendor_save", "修改廠商"), ("fund_save", "修改預算"), ("fund_spend", "直接支出"), ("order_place", "下訂"), ("order_receive", "到貨驗收"), ("order_pay", "核銷"), ("order_cancel", "取消訂購"),
+    ("suggest", "薦購"), ("suggest_reply", "回覆薦購"), ("serial_save", "修改訂閱"), ("serial_receive", "期刊點收"), ("serial_edit", "修改期別"), ("serial_claim", "催缺"), ("eres_save", "修改電子資源"), ("eres_list", "匯入期刊清單"), ("eres_delete", "刪除電子資源"),
     ("login", "登入"), ("login_fail", "登入失敗"), ("logout", "登出"), ("denied", "權限不足"),
     ("password", "更改密碼"), ("staff_add", "新增帳號"), ("staff_edit", "修改帳號"), ("staff_reset", "重設密碼"),
 ];

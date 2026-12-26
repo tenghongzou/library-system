@@ -1,5 +1,5 @@
 //! 館員用的頁面：登入、改密碼、帳號管理、稽核查詢，以及檢查登入與權限的中介層。
-use crate::{auth::{self, ACTIONS, ADMIN, AUDIT, Account, CATALOG, CIRC, Me, ROLES}, circ::CircError, web::{App, Fail, S, encode, layout}};
+use crate::{auth::{self, ACQ, ACTIONS, ADMIN, AUDIT, Account, CATALOG, CIRC, Me, ROLES}, circ::CircError, web::{App, Fail, S, encode, layout}};
 use axum::{
     Extension, Form, Json,
     extract::{ConnectInfo, Path, Query, Request, State},
@@ -105,6 +105,7 @@ pub fn page(me: &Me, title: &str, body: Markup) -> Markup {
         @if !me.must_change {
             @if me.has(CIRC) { a href="/desk" { "流通櫃檯" } a href="/patrons" { "讀者" } a href="/holds" { "預約" } }
             @if me.has(CATALOG) { a href="/catalog" { "編目" } a href="/authority" { "權威" } }
+            @if me.has(ACQ) { a href="/acq" { "採訪" } }
             @if me.has(ADMIN) { a href="/staff" { "館員帳號" } a href="/rules" { "規則" } a href="/terminals" { "自助機" } a href="/targets" { "外館" } }
             @if me.has(AUDIT) { a href="/audit" { "稽核紀錄" } }
         }
@@ -114,7 +115,7 @@ pub fn page(me: &Me, title: &str, body: Markup) -> Markup {
 }
 
 fn start(me: &Me) -> &'static str {
-    if me.must_change { "/account" } else if me.has(CIRC) { "/desk" } else if me.has(CATALOG) { "/catalog" } else if me.has(ADMIN) { "/staff" } else if me.has(AUDIT) { "/audit" } else { "/account" }
+    if me.must_change { "/account" } else if me.has(CIRC) { "/desk" } else if me.has(CATALOG) { "/catalog" } else if me.has(ACQ) { "/acq" } else if me.has(ADMIN) { "/staff" } else if me.has(AUDIT) { "/audit" } else { "/account" }
 }
 
 fn login_page(error: Option<&str>) -> Markup {
@@ -392,7 +393,7 @@ mod tests {
 
         // 每種權限各一個帳號，外加一個什麼權限都沒有的
         let mut who = vec![];
-        for role in [CIRC, CATALOG, AUDIT, ADMIN, "none"] {
+        for role in [CIRC, CATALOG, ACQ, AUDIT, ADMIN, "none"] {
             let a = Account { username: format!("u-{role}"), name: "測試".into(), branch: 1, roles: if role == "none" { vec![] } else { vec![role.into()] }, disabled: false };
             let pw = auth::add(&p, &By::default(), &a).await.unwrap();
             who.push((role, auth::login(&p, &a.username, pw, None).await.unwrap().unwrap()));
@@ -405,6 +406,9 @@ mod tests {
             ("GET", "/audit", AUDIT, ""),
             ("GET", "/patrons", CIRC, ""), ("GET", "/patrons/new", CIRC, ""), ("POST", "/patrons/new", CIRC, "card="), ("GET", "/patrons/1", CIRC, ""), ("POST", "/patrons/1", CIRC, "card="), ("POST", "/patrons/1/settle", CIRC, "amount=x"), ("POST", "/patrons/999/reset", CIRC, ""), ("GET", "/holds", CIRC, ""),
             ("GET", "/rules", ADMIN, ""), ("POST", "/rules", ADMIN, "a=x"), ("GET", "/terminals", ADMIN, ""), ("POST", "/terminals", ADMIN, "username="), ("POST", "/terminals/99", ADMIN, "what=toggle"), ("GET", "/targets", ADMIN, ""), ("POST", "/targets", ADMIN, "name="),
+            ("GET", "/acq", ACQ, ""), ("GET", "/vendors", ACQ, ""), ("POST", "/vendors", ACQ, "name="), ("GET", "/funds", ACQ, ""), ("POST", "/funds", ACQ, "name="), ("POST", "/funds/spend", ACQ, "note="), ("GET", "/orders", ACQ, ""), ("POST", "/orders", ACQ, "vendor=9"),
+            ("GET", "/orders/9", ACQ, ""), ("POST", "/orders/9/place", ACQ, "a=1"), ("GET", "/suggestions", ACQ, ""), ("POST", "/suggestions/9", ACQ, "accept=1"), ("GET", "/serials", ACQ, ""), ("GET", "/serials/new", ACQ, ""), ("POST", "/serials/new", ACQ, "vol=x"), ("GET", "/serials/9", ACQ, ""), ("POST", "/serials/9", ACQ, "a=1"), ("POST", "/serials/9/extra", ACQ, "a=1"),
+            ("GET", "/arrivals", ACQ, ""), ("GET", "/arrivals?late=1", ACQ, ""), ("POST", "/issues/9/receive", ACQ, "a=1"), ("GET", "/eres", ACQ, ""), ("GET", "/eres/new", ACQ, ""), ("POST", "/eres/new", ACQ, "name="), ("GET", "/eres/9", ACQ, ""), ("POST", "/eres/9", ACQ, "name="), ("POST", "/eres/9/list", ACQ, ""), ("POST", "/eres/9/delete", ACQ, ""),
             ("GET", "/catalog/external", CATALOG, ""), ("POST", "/catalog/external", CATALOG, "text=x"),
             ("GET", "/catalog", CATALOG, ""), ("GET", "/catalog/new", CATALOG, ""), ("POST", "/catalog/new", CATALOG, "title="), ("GET", "/catalog/1", CATALOG, ""), ("POST", "/catalog/1", CATALOG, "text=x"),
             ("POST", "/catalog/999/delete", CATALOG, ""), ("POST", "/catalog/999/restore", CATALOG, ""), ("POST", "/catalog/1/items", CATALOG, "barcodes="), ("GET", "/items/1", CATALOG, ""), ("POST", "/items/1", CATALOG, "barcode="),
@@ -431,7 +435,7 @@ mod tests {
             }
         }
         let n: i64 = p.get().await.unwrap().query_one("SELECT count(*) FROM audit WHERE action = 'denied'", &[]).await.unwrap().get(0);
-        assert_eq!(n as usize, routes.len() * 4, "每次權限不足都要留下紀錄");
+        assert_eq!(n as usize, routes.len() * 5, "每次權限不足都要留下紀錄");
 
         // 其他網站送來的請求，就算帶著有效登入也要擋下
         let t = Some(who[0].1.as_str());

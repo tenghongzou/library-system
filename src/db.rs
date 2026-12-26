@@ -3,7 +3,7 @@ use anyhow::{Context, Result};
 use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod};
 use tokio_postgres::{Client, NoTls};
 
-const MIGRATIONS: &[(i32, &str)] = &[(1, include_str!("../migrations/001_init.sql")), (2, include_str!("../migrations/002_staff.sql")), (3, include_str!("../migrations/003_catalog.sql")), (4, include_str!("../migrations/004_authority.sql")), (5, include_str!("../migrations/005_authority_source.sql")), (6, include_str!("../migrations/006_circulation.sql"))];
+const MIGRATIONS: &[(i32, &str)] = &[(1, include_str!("../migrations/001_init.sql")), (2, include_str!("../migrations/002_staff.sql")), (3, include_str!("../migrations/003_catalog.sql")), (4, include_str!("../migrations/004_authority.sql")), (5, include_str!("../migrations/005_authority_source.sql")), (6, include_str!("../migrations/006_circulation.sql")), (7, include_str!("../migrations/007_acquisition.sql"))];
 
 pub fn pool(url: &str, size: usize) -> Result<Pool> {
     let cfg: tokio_postgres::Config = url.parse().context("DATABASE_URL 格式錯誤")?;

@@ -45,6 +45,12 @@ pub async fn session(pool: &Pool, token: &str, ip: Option<IpAddr>) -> Res<Option
     Ok(Some(Reader { id: r.get(0), card: r.get(1), name: r.get(2), must_change: r.get(3), by: By { ip, via: Some("讀者自助".into()), ..Default::default() }, token }))
 }
 
+/// 借書證目前有效
+pub async fn active(pool: &Pool, token: &str) -> Res<bool> {
+    let r = pool.get().await?.query_opt("SELECT NOT p.blocked AND p.expires >= (now() AT TIME ZONE 'Asia/Taipei')::date FROM patron_session s JOIN patron p ON p.id = s.patron_id WHERE token_hash = $1", &[&auth::digest(token)]).await?;
+    Ok(r.is_some_and(|r| r.get(0)))
+}
+
 pub async fn logout(pool: &Pool, r: &Reader) -> Res<()> {
     pool.get().await?.execute("DELETE FROM patron_session WHERE token_hash = $1", &[&r.token]).await?;
     Ok(())

@@ -6,7 +6,7 @@ edition = "2024"
 [dependencies]
 anyhow = "1"
 argon2 = "0.6.0"
-axum = "0.8"
+axum = { version = "0.8", features = ["multipart"] }
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 crossbeam-channel = "0.5"

@@ -102,7 +102,8 @@ pub async fn place(pool: &Pool, by: &By, patron: i64, record: i64, want: Option<
         return Err(Denied("請選擇取書館"));
     }
     let q = tx.query_one(
-        "SELECT EXISTS (SELECT 1 FROM item i JOIN loan_rule u ON u.type_id = $2 AND u.kind = i.kind WHERE i.record_id = $1 AND i.status IN (0, 2) AND ($3::bigint IS NULL OR i.id = $3)),
+        "SELECT EXISTS (SELECT 1 FROM item i JOIN loan_rule u ON u.type_id = $2 AND u.kind = i.kind WHERE i.record_id = $1 AND i.status IN (0, 2) AND ($3::bigint IS NULL OR i.id = $3))
+                  OR ($3::bigint IS NULL AND EXISTS (SELECT 1 FROM purchase_line l JOIN purchase o ON o.id = l.purchase_id JOIN record r ON r.id = l.record_id JOIN loan_rule u ON u.type_id = $2 AND u.kind = r.kind WHERE l.record_id = $1 AND o.status = 1 AND l.received + l.cancelled < l.qty)),
                 EXISTS (SELECT 1 FROM loan l JOIN item i ON i.id = l.item_id WHERE l.patron_id = $4 AND i.record_id = $1 AND ($3::bigint IS NULL OR i.id = $3))",
         &[&record, &p.get::<_, i16>(0), &want, &patron]).await?;
     if !q.get::<_, bool>(0) {

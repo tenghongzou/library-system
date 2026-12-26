@@ -229,6 +229,13 @@ pub async fn set_deleted(pool: &Pool, by: &By, id: i64, deleted: bool) -> Res<()
         if q.get(2) {
             return Err(Denied("還有讀者預約，不能刪除"));
         }
+        let busy = tx.query_one("SELECT EXISTS (SELECT 1 FROM purchase_line l JOIN purchase p ON p.id = l.purchase_id WHERE l.record_id = $1 AND p.status < 2), EXISTS (SELECT 1 FROM subscription WHERE record_id = $1 AND NOT disabled)", &[&id]).await?;
+        if busy.get(0) {
+            return Err(Denied("還在訂購中，不能刪除"));
+        }
+        if busy.get(1) {
+            return Err(Denied("還在訂閱中，不能刪除"));
+        }
         if q.get(0) {
             return Err(Denied("還有未註銷的館藏，不能刪除書目"));
         }
@@ -266,6 +273,15 @@ fn check_barcode(b: &str) -> Res<()> {
 }
 
 pub async fn add_items(pool: &Pool, by: &By, record: i64, i: &Item, barcodes: &[String]) -> Res<usize> {
+    let mut c = pool.get().await?;
+    let tx = c.transaction().await?;
+    let n = insert_items(&tx, by, record, i, barcodes).await?;
+    tx.commit().await?;
+    Ok(n)
+}
+
+/// 在呼叫端的交易中新增館藏。只要有一個條碼不能用就整批失敗
+pub async fn insert_items(tx: &Transaction<'_>, by: &By, record: i64, i: &Item, barcodes: &[String]) -> Res<usize> {
     check_item(i)?;
     if barcodes.is_empty() || barcodes.len() > 500 {
         return Err(Denied("一次可新增 1 到 500 件，每行一個條碼"));
@@ -275,9 +291,7 @@ pub async fn add_items(pool: &Pool, by: &By, record: i64, i: &Item, barcodes: &[
     if let Some(b) = barcodes.iter().find(|b| !seen.insert(b.as_str())) {
         return Err(Invalid(format!("條碼「{b}」重複輸入")));
     }
-    let mut c = pool.get().await?;
-    let tx = c.transaction().await?;
-    if load(&tx, record, "FOR SHARE").await?.deleted {
+    if load(tx, record, "FOR SHARE").await?.deleted {
         return Err(Denied("這筆書目已刪除，請先還原"));
     }
     let call = Some(i.call_no.trim()).filter(|s| !s.is_empty());
@@ -292,7 +306,6 @@ pub async fn add_items(pool: &Pool, by: &By, record: i64, i: &Item, barcodes: &[
         return Err(Invalid(format!("這些條碼已經有人使用，本次全部沒有新增：{}", used.join("、"))));
     }
     tx.execute("INSERT INTO audit (staff_id, ip, action, target, detail) SELECT $1, $2, 'item_add', x, $4 FROM unnest($3::text[]) x", &[&by.staff, &by.ip, &barcodes, &format!("書目 {record}")]).await?;
-    tx.commit().await?;
     Ok(done.len())
 }
 

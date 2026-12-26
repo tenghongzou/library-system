@@ -1,5 +1,5 @@
 //! 公開查詢網站（OPAC）、流通櫃檯與 JSON API。
-use crate::{auth, authority, authority_page as authp, catalog_page as cat, circ::{self, CircError}, db, hold::{self}, notice, patron_page as pat, reader_page as reader, index::{Engine, Found, MAX_PAGE, PAGE, Params}, marc::{Heading, Marc, kind_name}, staff::{self, Guard, User}, text::heading_key};
+use crate::{acq_page as acq, auth, authority, authority_page as authp, catalog_page as cat, circ::{self, CircError}, db, eres_page as eres, hold, notice, serial, patron_page as pat, reader_page as reader, index::{Engine, Found, MAX_PAGE, PAGE, Params}, marc::{Heading, Marc, kind_name}, staff::{self, Guard, User}, text::heading_key};
 use anyhow::{Context, Result};
 use axum::{
     Extension, Json, Router,
@@ -77,6 +77,9 @@ pub async fn serve(url: &str, root: &std::path::Path, listen: &str, mailer: Opti
     let bg = app.clone();
     tokio::spawn(async move {
         loop {
+            if let Err(e) = serial::predict_all(&bg.pool).await {
+                tracing::error!("推算期刊期數失敗：{e:?}");
+            }
             if let Err(e) = notice::remind(&bg.pool).await {
                 tracing::error!("產生到期通知失敗：{e:?}");
             }
@@ -151,6 +154,27 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/staff", get(staff::list).post(staff::add))
         .route("/staff/{id}", get(staff::edit_form).post(staff::edit))
         .route("/staff/{id}/reset", post(staff::reset)), Some(auth::ADMIN), false);
+    let acq = need(Router::new()
+        .route("/acq", get(acq::home))
+        .route("/vendors", get(acq::vendors).post(acq::save_vendor))
+        .route("/funds", get(acq::funds).post(acq::save_fund))
+        .route("/funds/spend", post(acq::spend))
+        .route("/orders", get(acq::orders).post(acq::new_order))
+        .route("/orders/{id}", get(acq::order))
+        .route("/orders/{id}/{what}", post(acq::order_act))
+        .route("/suggestions", get(acq::suggestions))
+        .route("/suggestions/{id}", post(acq::answer))
+        .route("/serials", get(acq::serials))
+        .route("/serials/new", get(acq::new_serial).post(acq::subscribe))
+        .route("/serials/{id}", get(acq::serial).post(acq::update_serial))
+        .route("/serials/{id}/extra", post(acq::extra))
+        .route("/issues/{id}/{what}", post(acq::issue_act))
+        .route("/arrivals", get(acq::arrivals))
+        .route("/eres", get(eres::list))
+        .route("/eres/new", get(eres::new_form).post(eres::create))
+        .route("/eres/{id}", get(eres::edit_form).post(eres::edit))
+        .route("/eres/{id}/list", post(eres::upload).layer(axum::extract::DefaultBodyLimit::max(64 << 20)))
+        .route("/eres/{id}/delete", post(eres::delete)), Some(auth::ACQ), false);
     let patrons = need(Router::new()
         .route("/patrons", get(pat::list))
         .route("/patrons/new", get(pat::new_form).post(pat::create))
@@ -167,6 +191,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/my/renew", post(reader::renew))
         .route("/my/hold", get(reader::hold_form).post(reader::place))
         .route("/my/holds/{id}/cancel", post(reader::cancel))
+        .route("/my/suggest", get(reader::suggest_form).post(reader::suggest))
         .route("/my/account", get(reader::account).post(reader::change))
         .route("/my/logout", post(reader::logout))
         .route_layer(middleware::from_fn_with_state(app.clone(), reader::guard));
@@ -188,12 +213,15 @@ pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/", get(home))
         .route("/record/{id}", get(record))
+        .route("/eresources", get(eres::index))
+        .route("/e/{id}", get(eres::open))
+        .route("/e/title/{id}", get(eres::open_title))
         .route("/my/login", get(reader::login_form).post(reader::login))
         .route("/login", get(staff::login_form).post(staff::login))
         .route("/api/search", get(api_search))
         .route("/api/record/{id}/marc", get(raw_marc))
         .route("/healthz", get(health))
-        .merge(api).merge(names).merge(desk).merge(catalog).merge(admin).merge(audit).merge(own).merge(patrons).merge(rules).merge(my)
+        .merge(api).merge(names).merge(desk).merge(catalog).merge(admin).merge(audit).merge(own).merge(patrons).merge(acq).merge(rules).merge(my)
         .layer(middleware::from_fn(staff::gate))
         .layer(middleware::map_response(security_headers))
         .with_state(app)
@@ -356,8 +384,8 @@ fn link(p: &Params) -> String {
     format!("/?{}", v.join("&"))
 }
 
-fn page(title: &str, body: Markup) -> Markup {
-    layout(title, html! { a href="/my" { "我的借閱" } a href="/login" { "館員登入" } }, body)
+pub fn page(title: &str, body: Markup) -> Markup {
+    layout(title, html! { a href="/eresources" { "電子資源" } a href="/my" { "我的借閱" } a href="/login" { "館員登入" } }, body)
 }
 
 pub fn layout(title: &str, nav: Markup, body: Markup) -> Markup {
@@ -518,6 +546,8 @@ async fn record(State(a): S, Path(id): Path<i64>, Query(after): Query<After>, h:
         v
     };
     let (who, about) = (names(false), names(true));
+    drop(c);
+    let status = acq::public_status(&a, id).await?;
     let (class, m): (Option<String>, _) = (r.get(5), r.get::<_, Option<&[u8]>>(7).and_then(|m| Marc::parse(m).ok()));
     Ok(page(&title, html! {
         @if let Some(p) = r.get::<_, Option<i64>>(8) { p { "收錄於 " a href=(format!("/record/{p}")) { (r.get::<_, String>(9)) } } }
@@ -532,6 +562,8 @@ async fn record(State(a): S, Path(id): Path<i64>, Query(after): Query<After>, h:
             @if !about.is_empty() { dt { "主題" } dd { @for (t, to, rest) in &about { div { a href=(to) { (t) } @if !rest.is_empty() { " — " (rest) } } } } }
             @if r.get::<_, i64>(6) > 0 { dt { "整批館藏" } dd { (comma(r.get(6))) " 件（未逐件登錄）" } }
         }
+        (status)
+        @if let Some(m) = &m { (eres::full_text(&a, m).await?) }
         @if !items.is_empty() { section {
             h2 { "館藏" }
             p { a.button href=(format!("/my/hold?record={id}")) { "預約" } }

@@ -12,9 +12,10 @@ pub const COOKIE: &str = "__Host-reader";
 const COOKIE_ATTR: &str = "Path=/; Secure; HttpOnly; SameSite=Strict";
 type Me = Extension<Arc<Reader>>;
 
-/// 登入後要回到的頁面。只接受本站的預約頁，不能被用來轉址到別的網站
+/// 登入後要回到的頁面。只接受本站的預約頁與電子資源，不能被用來轉址到別的網站
 fn safe_next(s: &str) -> &str {
-    let ok = s.strip_prefix("/my/hold?record=").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    let digits = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+    let ok = ["/my/hold?record=", "/e/title/", "/e/"].iter().any(|p| s.strip_prefix(p).is_some_and(digits));
     if ok { s } else { "/my" }
 }
 
@@ -39,7 +40,7 @@ pub async fn guard(State(a): S, Extension(ip): Extension<Ip>, mut req: Request, 
 
 fn page(me: &Reader, title: &str, body: Markup) -> Markup {
     layout(title, html! {
-        @if !me.must_change { a href="/my" { "我的借閱" } }
+        @if !me.must_change { a href="/my" { "我的借閱" } a href="/my/suggest" { "推薦購書" } a href="/eresources" { "電子資源" } }
         a href="/my/account" { (me.name) }
         form method="post" action="/my/logout" { button.plain { "登出" } }
     }, body)
@@ -139,6 +140,35 @@ async fn finish(a: &App, me: &Reader, r: Result<(), CircError>, done: &str) -> R
     match r {
         Ok(()) => Ok(Redirect::to(&format!("/my?done={done}")).into_response()),
         Err(e) => Ok((StatusCode::CONFLICT, home_page(a, me, Some(Err(&user_error(e)?))).await?).into_response()),
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct Suggest {
+    title: String,
+    author: String,
+    number: String,
+    reason: String,
+}
+async fn suggest_page(a: &App, me: &Reader, f: &Suggest, msg: Option<Result<&str, &str>>) -> Result<Markup, Fail> {
+    let rows = a.pool.get().await?.query("SELECT title, status, reply FROM suggestion WHERE patron_id = $1 ORDER BY id DESC LIMIT 20", &[&me.id]).await?;
+    Ok(page(me, "推薦購書", html! {
+        h1 { "推薦購書" } p { "找不到想看的書嗎？可以推薦給圖書館，審核結果會通知你。" } (notice(msg))
+        form.narrow method="post" action="/my/suggest" autocomplete="off" {
+            label for="title" { "題名" } input #title name="title" value=(f.title) required maxlength="300"; label for="author" { "作者" } input #author name="author" value=(f.author) maxlength="200";
+            label for="number" { "ISBN 或 ISSN（可不填）" } input #number name="number" value=(f.number) maxlength="30"; label for="reason" { "推薦理由（可不填）" } textarea #reason name="reason" rows="3" maxlength="500" { "\n" (f.reason) } button { "送出" }
+        }
+        @if !rows.is_empty() { h2 { "我的推薦" } ul { @for r in &rows { li { (r.get::<_, String>(0)) "：" @match r.get::<_, i16>(1) { 1 => { span.yes { "同意採購" } } 2 => { span.no { "這次沒有採購" } } _ => { "審核中" } } @if !r.get::<_, String>(2).is_empty() { "，" (r.get::<_, String>(2)) } } } } }
+    }))
+}
+pub async fn suggest_form(State(a): S, Extension(me): Me) -> Result<Markup, Fail> {
+    suggest_page(&a, &me, &Suggest::default(), None).await
+}
+pub async fn suggest(State(a): S, Extension(me): Me, Form(f): Form<Suggest>) -> Result<Response, Fail> {
+    match crate::acq::suggest(&a.pool, &me.by, me.id, &f.title, &f.author, &f.number, &f.reason).await {
+        Ok(()) => Ok(suggest_page(&a, &me, &Suggest::default(), Some(Ok("已送出，謝謝推薦。"))).await?.into_response()),
+        Err(e) => Ok((StatusCode::UNPROCESSABLE_ENTITY, suggest_page(&a, &me, &f, Some(Err(&user_error(e)?))).await?).into_response()),
     }
 }
 
