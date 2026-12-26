@@ -1,0 +1,431 @@
+//! 公開查詢網站（OPAC）、流通櫃檯與 JSON API。
+use crate::{circ::{self, CircError}, db, index::{Engine, Found, MAX_PAGE, PAGE, Params}, marc::{Marc, kind_name}};
+use anyhow::{Result, ensure};
+use axum::{
+    Json, Router,
+    extract::{Path, Query, Request, State},
+    http::{StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use deadpool_postgres::Pool;
+use maud::{DOCTYPE, Markup, PreEscaped, html};
+use serde::{Deserialize, Serialize};
+use std::{sync::Arc, time::Duration};
+use subtle::ConstantTimeEq;
+use tokio::sync::Semaphore;
+
+struct App {
+    pool: Pool,
+    engine: Engine,
+    token: String,
+    /// 查詢吃 CPU，超過核心數的同時查詢只會互相拖慢，讓它們排隊
+    slots: Semaphore,
+}
+type S = State<Arc<App>>;
+
+struct Fail(StatusCode, String);
+impl<E: std::fmt::Display> From<E> for Fail {
+    fn from(e: E) -> Self {
+        tracing::error!("{e}");
+        Fail(StatusCode::INTERNAL_SERVER_ERROR, "系統發生錯誤，請稍後再試".into())
+    }
+}
+impl IntoResponse for Fail {
+    fn into_response(self) -> Response {
+        (self.0, page("發生問題", html! { h1 { (self.1) } p { a href="/" { "回首頁" } } })).into_response()
+    }
+}
+
+pub async fn serve(url: &str, root: &std::path::Path, listen: &str, token: String) -> Result<()> {
+    ensure!(token.len() >= 32, "LIBRARY_STAFF_TOKEN 至少要 32 字元");
+    db::migrate(url).await?;
+    let app = Arc::new(App { pool: db::pool(url, 32)?, engine: Engine::new(root)?, token, slots: Semaphore::new(std::thread::available_parallelism()?.get()) });
+    // 先載入詞典，第一位使用者才不用等
+    tokio::task::spawn_blocking(|| crate::text::query_units("暖機")).await?;
+
+    let bg = app.clone();
+    tokio::spawn(async move {
+        let mut writer = None;
+        loop {
+            let wait = match bg.engine.sync_once(&bg.pool, &mut writer).await {
+                Ok(0) => 1000,
+                Ok(_) => 0,
+                Err(e) => {
+                    tracing::error!("更新索引失敗，稍後重試：{e:#}");
+                    writer = None;
+                    10_000
+                }
+            };
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+        }
+    });
+    let bg = app.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(86_400)).await;
+            let r = async { { let c = bg.pool.get().await?; db::ensure_partitions(&c).await } };
+            if let Err(e) = r.await {
+                tracing::error!("{e:#}");
+            }
+        }
+    });
+
+    let staff = Router::new()
+        .route("/checkout", post(checkout))
+        .route("/checkin", post(checkin))
+        .route("/renew", post(renew))
+        .route("/patrons/{card}", get(patron))
+        .layer(middleware::from_fn_with_state(app.clone(), auth));
+    let r = Router::new()
+        .route("/", get(home))
+        .route("/record/{id}", get(record))
+        .route("/desk", get(desk))
+        .route("/api/search", get(api_search))
+        .route("/api/record/{id}/marc", get(raw_marc))
+        .nest("/api/circ", staff)
+        .route("/healthz", get(health))
+        .layer(middleware::map_response(security_headers))
+        .with_state(app);
+    let l = tokio::net::TcpListener::bind(listen).await?;
+    tracing::info!("服務啟動於 http://{listen}");
+    axum::serve(l, r).with_graceful_shutdown(async { drop(tokio::signal::ctrl_c().await) }).await?;
+    Ok(())
+}
+
+async fn security_headers(mut r: Response) -> Response {
+    let h = r.headers_mut();
+    h.insert(header::CONTENT_SECURITY_POLICY, "default-src 'none'; style-src 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'".parse().unwrap());
+    h.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
+    h.insert(header::REFERRER_POLICY, "same-origin".parse().unwrap());
+    r
+}
+
+async fn auth(State(a): S, req: Request, next: Next) -> Response {
+    let given = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()?.strip_prefix("Bearer ")).unwrap_or_default();
+    if !bool::from(given.as_bytes().ct_eq(a.token.as_bytes())) {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "館員權杖錯誤" }))).into_response();
+    }
+    next.run(req).await
+}
+
+async fn health(State(a): S) -> Result<Json<serde_json::Value>, Fail> {
+    let r = a.pool.get().await?.query_one("SELECT count(*) FROM (SELECT 1 FROM index_queue LIMIT 100001) q", &[]).await?;
+    Ok(Json(serde_json::json!({ "status": "ok", "indexed": a.engine.num_docs(), "queue": r.get::<_, i64>(0) })))
+}
+
+fn circ_reply<T: Serialize>(r: Result<T, CircError>) -> Response {
+    let (code, msg) = match r {
+        Ok(v) => return Json(v).into_response(),
+        Err(CircError::Denied(m)) => (StatusCode::CONFLICT, m),
+        Err(CircError::NotFound(m)) => (StatusCode::NOT_FOUND, m),
+        Err(CircError::Internal(e)) => {
+            tracing::error!("流通失敗：{e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "系統發生錯誤，本次操作沒有完成")
+        }
+    };
+    (code, Json(serde_json::json!({ "error": msg }))).into_response()
+}
+
+#[derive(Deserialize)]
+struct Out {
+    card: String,
+    barcode: String,
+}
+#[derive(Deserialize)]
+struct Code {
+    barcode: String,
+}
+async fn checkout(State(a): S, Json(b): Json<Out>) -> Response {
+    circ_reply(circ::checkout(&a.pool, b.card.trim(), b.barcode.trim()).await)
+}
+async fn checkin(State(a): S, Json(b): Json<Code>) -> Response {
+    circ_reply(circ::checkin(&a.pool, b.barcode.trim()).await)
+}
+async fn renew(State(a): S, Json(b): Json<Code>) -> Response {
+    circ_reply(circ::renew(&a.pool, b.barcode.trim()).await)
+}
+async fn patron(State(a): S, Path(card): Path<String>) -> Response {
+    circ_reply(circ::patron(&a.pool, card.trim()).await)
+}
+
+#[derive(Serialize)]
+struct Hit {
+    id: i64,
+    kind: &'static str,
+    title: String,
+    creator: Option<String>,
+    year: Option<i16>,
+    class_no: Option<String>,
+    unit_count: i64,
+    /// 最多數到 100
+    items: i64,
+    available: bool,
+}
+
+async fn find(a: &Arc<App>, p: &Params) -> Result<(Found, Vec<Hit>), Fail> {
+    let (b, q) = (a.clone(), Params { q: p.q.chars().take(200).collect(), ..p.clone() });
+    let found = {
+        let _slot = a.slots.acquire().await?;
+        tokio::task::spawn_blocking(move || b.engine.search(&q)).await??
+    };
+    let c = a.pool.get().await?;
+    let s = c.prepare_cached(
+        "SELECT r.id, r.kind, r.title, r.creator, r.year, r.class_no, r.unit_count,
+                (SELECT count(*) FROM (SELECT 1 FROM item i WHERE i.record_id = r.id AND i.status <> 4 LIMIT 100) x),
+                EXISTS (SELECT 1 FROM item i WHERE i.record_id = r.id AND i.status = 0 AND NOT EXISTS (SELECT 1 FROM loan l WHERE l.item_id = i.id))
+         FROM unnest($1::bigint[]) WITH ORDINALITY o(id, n) JOIN record r ON r.id = o.id WHERE NOT r.deleted ORDER BY o.n").await?;
+    let hits = c.query(&s, &[&found.ids]).await?.iter().map(|r| Hit {
+        id: r.get(0), kind: kind_name(r.get(1)), title: r.get(2), creator: r.get(3), year: r.get(4), class_no: r.get(5), unit_count: r.get(6), items: r.get(7), available: r.get(8),
+    }).collect();
+    Ok((found, hits))
+}
+
+/// 表單送出的空欄位（from=&to=）視為沒填
+fn params(raw: Vec<(String, String)>) -> Params {
+    let mut p = Params::default();
+    for (k, v) in raw.into_iter().filter(|x| !x.1.trim().is_empty()) {
+        match k.as_str() {
+            "q" => p.q = v,
+            "kind" => p.kind = v.parse().ok().filter(|k| (0..16).contains(k)),
+            "lang" => p.lang = Some(v),
+            "from" => p.from = v.parse().ok(),
+            "to" => p.to = v.parse().ok(),
+            "sort" => p.sort = Some(v),
+            "page" => p.page = v.parse().ok(),
+            _ => {}
+        }
+    }
+    p
+}
+
+async fn api_search(State(a): S, Query(raw): Query<Vec<(String, String)>>) -> Result<Response, Fail> {
+    let (f, hits) = find(&a, &params(raw)).await?;
+    Ok(Json(serde_json::json!({ "total": f.total, "kinds": f.kinds, "langs": f.langs, "decades": f.decades, "hits": hits })).into_response())
+}
+
+fn comma(n: i64) -> String {
+    let s = n.to_string();
+    s.as_bytes().rchunks(3).rev().map(|c| std::str::from_utf8(c).unwrap()).collect::<Vec<_>>().join(",")
+}
+
+fn lang_name(l: &str) -> &str {
+    match l {
+        "chi" => "中文", "eng" => "英文", "jpn" => "日文", "kor" => "韓文", "fre" => "法文", "ger" => "德文", "spa" => "西班牙文",
+        "rus" => "俄文", "ita" => "義大利文", "por" => "葡萄牙文", "lat" => "拉丁文", "ara" => "阿拉伯文", "dut" => "荷蘭文", "pol" => "波蘭文",
+        "zxx" => "無語言內容", "und" => "未定", "mul" => "多種語言", _ => l,
+    }
+}
+
+fn encode(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+fn link(p: &Params) -> String {
+    let mut v = vec![];
+    let mut add = |k: &str, x: Option<String>| v.extend(x.filter(|x| !x.is_empty()).map(|x| format!("{k}={}", encode(&x))));
+    add("q", Some(p.q.clone()));
+    add("kind", p.kind.map(|x| x.to_string()));
+    add("lang", p.lang.clone());
+    add("from", p.from.map(|x| x.to_string()));
+    add("to", p.to.map(|x| x.to_string()));
+    add("sort", p.sort.clone());
+    add("page", p.page.filter(|n| *n > 1).map(|x| x.to_string()));
+    format!("/?{}", v.join("&"))
+}
+
+fn page(title: &str, body: Markup) -> Markup {
+    html! {
+        (DOCTYPE)
+        html lang="zh-Hant" {
+            head {
+                meta charset="utf-8";
+                meta name="viewport" content="width=device-width, initial-scale=1";
+                title { (title) " · 館藏查詢" }
+                style { (PreEscaped(include_str!("style.css"))) }
+            }
+            body {
+                header { div.wrap { a.brand href="/" { "館藏查詢" } nav { a href="/desk" { "流通櫃檯" } } } }
+                main.wrap { (body) }
+            }
+        }
+    }
+}
+
+fn search_box(p: &Params) -> Markup {
+    html! {
+        form.search action="/" {
+            label for="q" { "書名、作者、主題或 ISBN" }
+            div.row {
+                input #q type="search" name="q" value=(p.q) maxlength="200";
+                button { "查詢" }
+            }
+            @if let Some(k) = p.kind { input type="hidden" name="kind" value=(k); }
+            @if let Some(l) = &p.lang { input type="hidden" name="lang" value=(l); }
+            @if let Some(s) = &p.sort { input type="hidden" name="sort" value=(s); }
+        }
+    }
+}
+
+async fn home(State(a): S, Query(raw): Query<Vec<(String, String)>>) -> Result<Markup, Fail> {
+    if raw.is_empty() {
+        let c = a.pool.get().await?;
+        let rows = c.query("SELECT kind, records, items, units FROM stat ORDER BY items + units DESC, records DESC", &[]).await?;
+        let total: i64 = rows.iter().map(|r| r.get::<_, i64>(2) + r.get::<_, i64>(3)).sum();
+        return Ok(page("首頁", html! {
+            h1 { "查詢館藏" }
+            (search_box(&Params::default()))
+            @if !rows.is_empty() {
+                section {
+                    h2 { "全館 " (comma(total)) " 件館藏" }
+                    table {
+                        thead { tr { th { "類型" } th.n { "書目" } th.n { "館藏件數" } } }
+                        tbody { @for r in &rows { @let k: i16 = r.get(0);
+                            tr { td { a href=(format!("/?kind={k}")) { (kind_name(k)) } } td.n { (comma(r.get(1))) } td.n { (comma(r.get::<_, i64>(2) + r.get::<_, i64>(3))) } }
+                        } }
+                    }
+                }
+            }
+        }));
+    }
+    let p = params(raw);
+    let (f, hits) = find(&a, &p).await?;
+    let first = |q: Params| link(&Params { page: None, ..q });
+    let n = p.page.unwrap_or(1).clamp(1, MAX_PAGE);
+    let pages = (f.total as usize).div_ceil(PAGE).min(MAX_PAGE);
+    let title = if p.q.is_empty() { "瀏覽館藏".to_string() } else { p.q.clone() };
+    Ok(page(&title, html! {
+        (search_box(&p))
+        div.cols {
+            aside {
+                @if p.kind.is_some() || p.lang.is_some() || p.from.is_some() || p.to.is_some() {
+                    h2 { "目前篩選" }
+                    ul.on {
+                        @if let Some(k) = p.kind { li { a href=(first(Params { kind: None, ..p.clone() })) { "取消「" (kind_name(k)) "」" } } }
+                        @if let Some(l) = &p.lang { li { a href=(first(Params { lang: None, ..p.clone() })) { "取消「" (lang_name(l)) "」" } } }
+                        @if p.from.is_some() || p.to.is_some() { li { a href=(first(Params { from: None, to: None, ..p.clone() })) { "取消年代" } } }
+                    }
+                }
+                @if p.kind.is_none() && f.kinds.len() > 1 { h2 { "類型" } ul { @for (k, c) in &f.kinds { li { a href=(first(Params { kind: Some(*k), ..p.clone() })) { (kind_name(*k)) } span { (comma(*c as i64)) } } } } }
+                @if p.lang.is_none() && f.langs.len() > 1 { h2 { "語言" } ul { @for (l, c) in &f.langs { li { a href=(first(Params { lang: Some(l.clone()), ..p.clone() })) { (lang_name(l)) } span { (comma(*c as i64)) } } } } }
+                @if p.from.is_none() && p.to.is_none() && f.decades.len() > 1 { h2 { "年代" } ul { @for (d, c) in &f.decades { li { a href=(first(Params { from: Some(*d), to: Some(d + 9), ..p.clone() })) { (d) "–" (d + 9) } span { (comma(*c as i64)) } } } } }
+            }
+            section.results {
+                div.bar {
+                    h1 { "共 " (comma(f.total as i64)) " 筆書目" }
+                    @if !p.q.is_empty() {
+                        @if p.sort.is_some() { a href=(first(Params { sort: None, ..p.clone() })) { "改依相關度排序" } }
+                        @else { a href=(first(Params { sort: Some("new".into()), ..p.clone() })) { "改依年份排序" } }
+                    }
+                }
+                @if hits.is_empty() { p { "找不到符合的館藏。可以減少字詞，或取消篩選再試。" } }
+                ol start=((n - 1) * PAGE + 1) {
+                    @for h in &hits { li {
+                        a.title href=(format!("/record/{}", h.id)) { (h.title) }
+                        p.meta { (h.kind) @if let Some(c) = &h.creator { " · " (c) } @if let Some(y) = h.year { " · " (y) } @if let Some(c) = &h.class_no { " · " (c) } }
+                        p.stock {
+                            @if h.items > 0 {
+                                @if h.available { span.yes { "有館藏在架" } } @else { span.no { "目前無在架館藏" } }
+                                " 共 " (if h.items >= 100 { "100 件以上".to_string() } else { format!("{} 件", h.items) })
+                            }
+                            @if h.unit_count > 0 { " 整批館藏 " (comma(h.unit_count)) " 件" }
+                        }
+                    } }
+                }
+                @if pages > 1 { nav.pages {
+                    @if n > 1 { a href=(link(&Params { page: Some(n - 1), ..p.clone() })) { "上一頁" } }
+                    span { "第 " (n) " / " (pages) " 頁" }
+                    @if n < pages { a href=(link(&Params { page: Some(n + 1), ..p.clone() })) { "下一頁" } }
+                } }
+            }
+        }
+    }))
+}
+
+#[derive(Deserialize)]
+struct After {
+    /// 從哪個編號之後開始列。用編號而不是頁數，期刊有上萬冊時翻頁一樣快
+    #[serde(default)]
+    item: i64,
+    #[serde(default)]
+    child: i64,
+}
+
+async fn record(State(a): S, Path(id): Path<i64>, Query(after): Query<After>) -> Result<Markup, Fail> {
+    let c = a.pool.get().await?;
+    let s = c.prepare_cached("SELECT r.kind, r.title, r.creator, r.year, r.lang, r.class_no, r.unit_count, r.marc, p.id, p.title FROM record r LEFT JOIN record p ON p.id = r.parent_id WHERE r.id = $1 AND NOT r.deleted").await?;
+    let r = c.query_opt(&s, &[&id]).await?.ok_or(Fail(StatusCode::NOT_FOUND, "查無此書目".into()))?;
+    let s = c.prepare_cached(
+        "SELECT i.id, i.barcode, b.name, i.status, i.call_no, l.due_at AT TIME ZONE 'Asia/Taipei' FROM item i JOIN branch b ON b.id = i.branch_id LEFT JOIN loan l ON l.item_id = i.id
+         WHERE i.record_id = $1 AND i.id > $2 AND i.status <> 4 ORDER BY i.id LIMIT 51").await?;
+    let items = c.query(&s, &[&id, &after.item]).await?;
+    let s = c.prepare_cached("SELECT id, title, kind FROM record WHERE parent_id = $1 AND id > $2 AND NOT deleted ORDER BY id LIMIT 51").await?;
+    let kids = c.query(&s, &[&id, &after.child]).await?;
+    let title: String = r.get(1);
+    let (class, m): (Option<String>, _) = (r.get(5), r.get::<_, Option<&[u8]>>(7).and_then(|m| Marc::parse(m).ok()));
+    Ok(page(&title, html! {
+        @if let Some(p) = r.get::<_, Option<i64>>(8) { p { "收錄於 " a href=(format!("/record/{p}")) { (r.get::<_, String>(9)) } } }
+        h1 { (title) }
+        dl {
+            dt { "類型" } dd { (kind_name(r.get(0))) }
+            @if let Some(x) = r.get::<_, Option<String>>(2) { dt { "作者" } dd { (x) } }
+            @if let Some(x) = r.get::<_, Option<i16>>(3) { dt { "年份" } dd { (x) } }
+            @if let Some(x) = r.get::<_, Option<&str>>(4) { dt { "語言" } dd { (lang_name(x)) } }
+            @if let Some(x) = &class { dt { "分類號" } dd { (x) } }
+            @if r.get::<_, i64>(6) > 0 { dt { "整批館藏" } dd { (comma(r.get(6))) " 件（未逐件登錄）" } }
+        }
+        @if !items.is_empty() { section {
+            h2 { "館藏" }
+            table {
+                thead { tr { th { "條碼" } th { "館別" } th { "索書號" } th { "狀態" } } }
+                tbody { @for i in items.iter().take(50) { @let due: Option<chrono::NaiveDateTime> = i.get(5); tr {
+                    td { (i.get::<_, String>(1)) } td { (i.get::<_, String>(2)) }
+                    td { (i.get::<_, Option<String>>(4).or(class.clone()).unwrap_or_default()) }
+                    td { @match (due, i.get::<_, i16>(3)) {
+                        (Some(d), _) => { span.no { "借出，" (d.format("%Y-%m-%d")) " 到期" } }
+                        (_, 0) => { span.yes { "在架" } } (_, 1) => { "限館內使用" } (_, 2) => { "修復中" } _ => { "遺失" }
+                    } }
+                } } }
+            }
+            @if items.len() > 50 { p { a href=(format!("?item={}", items[49].get::<_, i64>(0))) { "後 50 件" } } }
+        } }
+        @if !kids.is_empty() { section {
+            h2 { "本全宗的資料" }
+            ul { @for k in kids.iter().take(50) { li { a href=(format!("/record/{}", k.get::<_, i64>(0))) { (k.get::<_, String>(1)) } " " small { (kind_name(k.get(2))) } } } }
+            @if kids.len() > 50 { p { a href=(format!("?child={}", kids[49].get::<_, i64>(0))) { "後 50 筆" } } }
+        } }
+        @if let Some(m) = m { details {
+            summary { "MARC 原始欄位" }
+            div.scroll { table.marc { tbody { @for f in &m.fields { tr { td { (f.tag) } td { (f.ind) } td {
+                @for (c, v) in &f.subs { @if *c != '\0' { b { "‡" (c) " " } } (v) " " }
+            } } } } } }
+            p { a href=(format!("/api/record/{id}/marc")) { "下載 ISO 2709" } }
+        } }
+    }))
+}
+
+async fn raw_marc(State(a): S, Path(id): Path<i64>) -> Result<Response, Fail> {
+    let r = a.pool.get().await?.query_opt("SELECT marc FROM record WHERE id = $1 AND NOT deleted", &[&id]).await?;
+    let m = r.and_then(|r| r.get::<_, Option<Vec<u8>>>(0)).ok_or(Fail(StatusCode::NOT_FOUND, "此書目沒有 MARC 資料".into()))?;
+    Ok(([(header::CONTENT_TYPE, "application/marc".to_string()), (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{id}.mrc\""))], m).into_response())
+}
+
+async fn desk() -> Markup {
+    page("流通櫃檯", html! {
+        h1 { "流通櫃檯" }
+        form #f autocomplete="off" {
+            label for="token" { "館員權杖" } input #token type="password" required;
+            fieldset { legend { "作業" }
+                label { input type="radio" name="act" value="checkout" checked; " 借書" }
+                label { input type="radio" name="act" value="checkin"; " 還書" }
+                label { input type="radio" name="act" value="renew"; " 續借" }
+            }
+            div #cardrow { label for="card" { "借書證號" } input #card; }
+            label for="barcode" { "條碼" } input #barcode required;
+            button { "送出" }
+        }
+        section { h2 { "本次紀錄" } ol #log reversed aria-live="polite" {} }
+        script { (PreEscaped(include_str!("desk.js"))) }
+    })
+}

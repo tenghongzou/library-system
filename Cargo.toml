@@ -1,0 +1,33 @@
+[package]
+name = "library-system"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+crossbeam-channel = "0.5"
+deadpool-postgres = "0.14"
+dotenvy = "0.15"
+flate2 = "1"
+futures-util = "0.3"
+jieba-rs = { version = "0.12.1", default-features = false }
+maud = { version = "0.27", features = ["axum"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+subtle = "2"
+tantivy = "0.27"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "signal", "net"] }
+tokio-postgres = { version = "0.7", features = ["with-chrono-0_4"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+unicode-normalization = "0.1"
+
+# 斷詞與索引在 debug 模式下慢到無法使用
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"

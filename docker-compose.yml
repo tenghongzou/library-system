@@ -1,0 +1,24 @@
+# 開發用資料庫。只綁本機；正式環境請改用自己的密碼與主機。
+services:
+  db:
+    image: postgres:18-alpine
+    container_name: library-db
+    environment:
+      POSTGRES_USER: library
+      POSTGRES_DB: library
+      POSTGRES_PASSWORD: ${LIBRARY_DB_PASSWORD:?請先在 .env 設定 LIBRARY_DB_PASSWORD}
+      POSTGRES_INITDB_ARGS: "--locale-provider=builtin --builtin-locale=C.UTF-8 --encoding=UTF8"
+    ports: ["127.0.0.1:55433:5432"]
+    volumes: ["db:/var/lib/postgresql"]
+    shm_size: 2g
+    mem_limit: 10g
+    command: >
+      postgres -c shared_buffers=3GB -c effective_cache_size=8GB -c maintenance_work_mem=1GB
+      -c max_wal_size=8GB -c checkpoint_timeout=15min -c wal_compression=lz4
+      -c random_page_cost=1.1 -c max_parallel_maintenance_workers=4 -c default_toast_compression=lz4
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U library"]
+      interval: 5s
+      retries: 20
+volumes:
+  db:
