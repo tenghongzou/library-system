@@ -8,7 +8,7 @@ use tantivy::{
     DocId, Index, IndexReader, IndexWriter, Order, ReloadPolicy, Score, SegmentOrdinal, SegmentReader, TantivyDocument, Term,
     collector::{Collector, DocSetCollector, SegmentCollector, TopDocs},
     columnar::Column,
-    query::{AllQuery, BooleanQuery, BoostQuery, ConstScoreQuery, DisjunctionMaxQuery, Occur, PhraseQuery, Query, RangeQuery, TermQuery},
+    query::{AllQuery, BooleanQuery, BoostQuery, ConstScoreQuery, DisjunctionMaxQuery, Occur, PhraseQuery, Query, RangeQuery, TermQuery, TermSetQuery},
     schema::{FAST, Field, INDEXED, IndexRecordOption, STRING, Schema, TextFieldIndexing, TextOptions},
 };
 use tokio_postgres::Row;
@@ -141,7 +141,7 @@ pub async fn rebuild(url: &str, root: &Path, workers: usize, mem_mb: usize) -> R
     lock.batch_execute(&format!("SELECT pg_advisory_lock({LOCK})")).await?;
     // 所有讀取者共用同一個快照，讀到的是同一瞬間的資料
     let snap = db::connect(url).await?;
-    snap.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ; CREATE TEMP TABLE done AS SELECT * FROM index_queue").await?;
+    snap.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ; CREATE TEMP TABLE done AS SELECT * FROM index_queue; CREATE TEMP TABLE done_auth AS SELECT * FROM authority_queue").await?;
     let snapshot: String = snap.query_one("SELECT pg_export_snapshot()", &[]).await?.get(0);
     let max: i64 = snap.query_one("SELECT coalesce(max(id), 0) FROM record", &[]).await?.get(0);
     let has: bool = snap.query_one("SELECT EXISTS (SELECT 1 FROM authority)", &[]).await?.get(0);
@@ -191,7 +191,7 @@ pub async fn rebuild(url: &str, root: &Path, workers: usize, mem_mb: usize) -> R
     let prev = current(root);
     set_current(root, &name)?;
     // 只清掉快照當時已在佇列、且之後沒再變動的紀錄
-    snap.batch_execute("COMMIT; DELETE FROM index_queue q USING done d WHERE q.record_id = d.record_id AND q.token = d.token").await?;
+    snap.batch_execute("COMMIT; DELETE FROM index_queue q USING done d WHERE q.record_id = d.record_id AND q.token = d.token; DELETE FROM authority_queue q USING done_auth d WHERE q.kind = d.kind AND q.key = d.key AND q.token = d.token").await?;
     // 保留前一版供回復，更舊的刪除（仍被開啟的檔案在 Windows 刪不掉，下次再清）
     for e in std::fs::read_dir(root)?.flatten().filter(|e| e.path().is_dir()) {
         let d = e.file_name().to_string_lossy().to_string();
@@ -377,19 +377,16 @@ impl Engine {
 
     /// 權威異動後，找出用到那些寫法的書目，排入重新索引。
     /// 索引裡還沒有的書目不必管：它們之後建索引時就會讀到新的權威。
-    async fn spread(&self, tx: &deadpool_postgres::Transaction<'_>) -> Result<()> {
-        let q = tx.query("SELECT kind, key, token FROM authority_queue ORDER BY token LIMIT 200", &[]).await?;
+    async fn spread(&self, tx: &deadpool_postgres::Transaction<'_>) -> Result<bool> {
+        let q = tx.query("SELECT kind, key, token FROM authority_queue ORDER BY token LIMIT 5000", &[]).await?;
         if q.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let keys: Vec<(i16, String)> = q.iter().map(|r| (r.get(0), r.get(1))).collect();
         let ids = tokio::task::block_in_place(|| -> Result<Vec<i64>> {
             let s = self.handle().reader.searcher();
-            let any = keys.iter().map(|(k, x)| {
-                let t = Term::from_field_text(self.fields.headings, &heading_term(*k, x));
-                (Occur::Should, Box::new(TermQuery::new(t, IndexRecordOption::Basic)) as Box<dyn Query>)
-            }).collect();
-            let mut docs: Vec<_> = s.search(&BooleanQuery::new(any), &DocSetCollector)?.into_iter().collect();
+            let any = keys.iter().map(|(k, x)| Term::from_field_text(self.fields.headings, &heading_term(*k, x)));
+            let mut docs: Vec<_> = s.search(&TermSetQuery::new(any), &DocSetCollector)?.into_iter().collect();
             docs.sort_unstable();
             let mut ids = Vec::with_capacity(docs.len());
             for seg in docs.chunk_by(|a, b| a.segment_ord == b.segment_ord) {
@@ -401,7 +398,7 @@ impl Engine {
         tx.execute("INSERT INTO index_queue (record_id) SELECT i FROM unnest($1::bigint[]) i ORDER BY i ON CONFLICT (record_id) DO UPDATE SET token = excluded.token", &[&ids]).await?;
         let tokens: Vec<i64> = q.iter().map(|r| r.get(2)).collect();
         tx.execute("DELETE FROM authority_queue WHERE token = ANY($1)", &[&tokens]).await?;
-        Ok(())
+        Ok(true)
     }
 
     /// 處理一批待更新的書目，回傳筆數。索引先提交、佇列後刪除，中途當機頂多重做，不會漏。
@@ -412,11 +409,12 @@ impl Engine {
             return Ok(0); // 正在重建
         }
         self.reopen()?;
-        self.spread(&tx).await?;
+        let spread = self.spread(&tx).await?;
         let q = tx.query("SELECT record_id, token FROM index_queue ORDER BY token LIMIT 5000", &[]).await?;
         if q.is_empty() {
-            tx.commit().await?; // 權威佇列可能已處理，只是沒有書目受影響
-            return Ok(0);
+            // 權威佇列可能已處理，只是沒有書目受影響。回傳非零，呼叫端才會馬上處理下一批
+            tx.commit().await?;
+            return Ok(spread as usize);
         }
         let ids: Vec<i64> = q.iter().map(|r| r.get(0)).collect();
         let tokens: Vec<i64> = q.iter().map(|r| r.get(1)).collect();

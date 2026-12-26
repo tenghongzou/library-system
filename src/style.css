@@ -31,5 +31,6 @@ nav{display:flex;flex-wrap:wrap;align-items:center;gap:4px 20px}header .wrap{gap
 .secret{font:600 1.5rem/1.5 Consolas,ui-monospace,monospace;overflow-wrap:anywhere}.button{display:inline-block;padding:9px 20px;border-radius:6px;background:var(--acc);color:var(--bg);text-decoration:none}.danger{background:var(--no)}
 textarea{resize:vertical}.code,.marcview{font:14px/1.6 Consolas,ui-monospace,"Noto Sans Mono CJK TC","Microsoft JhengHei",monospace!important}.marcview{white-space:pre-wrap;overflow-wrap:anywhere}
 details{margin:16px 0}summary{cursor:pointer}.plainlist{list-style:none;padding:0}.plainlist li{padding:8px 0;border-bottom:1px solid var(--line)}
+.name{display:grid;grid-template-columns:120px 1fr;gap:4px 8px;margin:8px 0}.name small{grid-column:2}.name small:empty{display:none}.names .meta{margin:4px 0}
 .time{white-space:nowrap;font-variant-numeric:tabular-nums}
 @media(max-width:720px){.cols{grid-template-columns:minmax(0,1fr)}aside{order:2}}

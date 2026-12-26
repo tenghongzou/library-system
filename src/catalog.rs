@@ -1,5 +1,5 @@
 //! 編目：書目與館藏的新增、修改、刪除。每次修改都保留前一版，並與稽核紀錄同一個交易。
-use crate::{auth::{self, By}, circ::{CircError::{self, Denied, Internal, Invalid, NotFound}, Res}, marc::{Draft, KINDS, Marc, kind_name, taipei_now, valid_number}};
+use crate::{auth::{self, By}, authority, circ::{CircError::{self, Denied, Internal, Invalid, NotFound}, Res}, marc::{Draft, KINDS, Marc, heading_name, kind_name, taipei_now, valid_number}, text::heading_key};
 use deadpool_postgres::{GenericClient, Pool, Transaction};
 use tokio_postgres::error::SqlState;
 
@@ -25,7 +25,7 @@ pub async fn load(c: &impl GenericClient, id: i64, lock: &str) -> Res<Record> {
         Some(m) => Marc::parse(m).map_err(|e| Internal(e.to_string()))?,
         // 只有簡編資料的書目，由現有欄位產生 MARC
         None => Draft {
-            kind, title: title.clone(), creator: r.get::<_, Option<String>>(9).unwrap_or_default(), year: r.get(10),
+            kind, title: title.clone(), authors: r.get::<_, Option<String>>(9).into_iter().map(|a| (1, a)).collect(), year: r.get(10),
             lang: r.get::<_, Option<String>>(11).unwrap_or_default(), class_no: r.get::<_, Option<String>>(12).unwrap_or_default(), ..Default::default()
         }.to_marc(&control_no),
     };
@@ -51,6 +51,27 @@ fn check_units(n: i64) -> Res<()> {
     if (0..=1_000_000_000).contains(&n) { Ok(()) } else { Err(Denied("整批數量要在 0 到 10 億之間")) }
 }
 
+/// 沒指定類別的作者與主題，依現有權威判斷。只有一種可能才採用；有好幾種就請館員選
+async fn decide(tx: &Transaction<'_>, names: &[(i16, String)], allowed: &[i16]) -> Res<Vec<(i16, String)>> {
+    let key = |s: &str| heading_key(s.split("--").next().unwrap_or_default());
+    let want = names.iter().filter(|n| n.0 == 0).flat_map(|n| allowed.iter().map(|k| (*k, key(&n.1)))).collect();
+    let map = authority::resolve(&**tx, want).await?;
+    names.iter().map(|(kind, name)| {
+        if !(0..=6).contains(kind) || (*kind != 0 && !allowed.contains(kind)) {
+            return Err(Denied("作者或主題的類別不正確"));
+        }
+        let found: Vec<i16> = allowed.iter().copied().filter(|k| *kind == 0 && map.contains_key(&(*k, key(name)))).collect();
+        match found[..] {
+            [] => Ok((*kind, name.clone())),
+            [k] => Ok((k, name.clone())),
+            _ => Err(Invalid(format!("「{name}」同時是{}，請在前面選擇類別", found.iter().map(|k| heading_name(*k)).collect::<Vec<_>>().join("和")))),
+        }
+    }).collect()
+}
+/// 作者可以是人、團體、會議，或當作團體的國家與城市
+pub const AUTHOR_KINDS: [i16; 4] = [1, 2, 3, 5];
+pub const SUBJECT_KINDS: [i16; 6] = [4, 1, 2, 3, 5, 6];
+
 pub async fn create(pool: &Pool, by: &By, d: &Draft, parent: Option<i64>, units: i64) -> Res<i64> {
     if d.title.trim().is_empty() {
         return Err(Denied("請填寫題名"));
@@ -69,6 +90,7 @@ pub async fn create(pool: &Pool, by: &By, d: &Draft, parent: Option<i64>, units:
         check_parent(&tx, id, p).await?;
     }
     let no = format!("local{id}");
+    let d = Draft { authors: decide(&tx, &d.authors, &AUTHOR_KINDS).await?, subjects: decide(&tx, &d.subjects, &SUBJECT_KINDS).await?, ..d.clone() };
     let raw = d.to_marc(&no).to_bytes().map_err(|e| Invalid(e.to_string()))?;
     let s = Marc::parse(&raw).ok().and_then(|m| m.summary()).ok_or(Denied("題名不能只有標點符號"))?;
     tx.execute(
@@ -295,7 +317,7 @@ mod tests {
     async fn 書目從新增到還原() {
         let p = setup("catalog").await;
         let by = By::default();
-        let d = Draft { kind: 1, title: "臺灣通史".into(), creator: "連橫".into(), year: Some(1920), lang: "chi".into(), ..Default::default() };
+        let d = Draft { kind: 1, title: "臺灣通史".into(), authors: vec![(0, "連橫".into())], year: Some(1920), lang: "chi".into(), ..Default::default() };
         for bad in [Draft { title: " / ".into(), ..d.clone() }, Draft { year: Some(20), ..d.clone() }, Draft { number: "123".into(), ..d.clone() }] {
             assert!(matches!(create(&p, &by, &bad, None, 0).await, Err(Denied(_))), "{bad:?}");
         }
@@ -359,6 +381,26 @@ mod tests {
         let r = load(&c, 1, "").await.unwrap();
         save(&p, &by, 1, &Edit { text: r.marc.to_text().replace("紅樓夢", "石頭記"), parent: None, units: 3, stamp: r.stamp }).await.unwrap();
         assert_eq!(load(&c, 1, "").await.unwrap().title, "石頭記");
+    }
+
+    #[tokio::test]
+    async fn 簡易表單依權威決定類別() {
+        let p = setup("decide").await;
+        let by = By::default();
+        let mk = |kind, name: &str, v: &str| authority::Authority { kind, preferred: name.into(), variants: vec![v.into()], ..Default::default() };
+        for a in [mk(1, "魯迅, 1881-1936", "周樹人"), mk(2, "國立臺灣大學", "臺大"), mk(5, "臺灣", "Taiwan"), mk(1, "華盛頓", "x1"), mk(5, "華盛頓", "x2")] {
+            authority::save(&p, &by, &a, false).await.unwrap();
+        }
+        let d = Draft { kind: 1, title: "甲".into(), authors: vec![(0, "台大".into()), (0, "没有權威的人".into())], subjects: vec![(0, "周树人".into()), (0, "Taiwan -- History".into()), (0, "文學".into()), (6, "小說".into())], ..Default::default() };
+        let id = create(&p, &by, &d, None, 0).await.unwrap();
+        let t = load(&p.get().await.unwrap(), id, "").await.unwrap().marc.to_text();
+        for want in ["110 2# $a台大", "700 1# $a没有權威的人", "600 14 $a周树人", "651 #4 $aTaiwan$xHistory", "650 #4 $a文學", "655 #4 $a小說"] {
+            assert!(t.contains(want), "{want}\n{t}");
+        }
+        let two = Draft { subjects: vec![(0, "華盛頓".into())], ..d.clone() };
+        assert!(matches!(create(&p, &by, &two, None, 0).await, Err(Invalid(m)) if m.contains("人名和地名")));
+        create(&p, &by, &Draft { subjects: vec![(5, "華盛頓".into())], ..d.clone() }, None, 0).await.unwrap();
+        assert!(create(&p, &by, &Draft { authors: vec![(4, "主題".into())], ..d }, None, 0).await.is_err(), "主題不能當作者");
     }
 
     #[tokio::test]

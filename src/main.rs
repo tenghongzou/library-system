@@ -1,5 +1,6 @@
 mod auth;
 mod authority;
+mod authority_import;
 mod authority_page;
 mod bench;
 mod catalog;
@@ -39,6 +40,18 @@ enum Cmd {
         #[arg(long)]
         source: String,
         #[arg(long, default_value_t = 8)]
+        workers: usize,
+        files: Vec<PathBuf>,
+    },
+    /// 匯入權威檔（MARC 21、MARCXML，或國會圖書館的 MADS/RDF JSON-LD，可為 .gz）。可重跑
+    ImportAuthority {
+        /// 資料來源代碼，與控制號一起識別權威
+        #[arg(long)]
+        source: String,
+        /// 有對應漢字時仍以羅馬拼音作為首選
+        #[arg(long)]
+        latin: bool,
+        #[arg(long, default_value_t = 6)]
         workers: usize,
         files: Vec<PathBuf>,
     },
@@ -92,6 +105,15 @@ async fn main() -> Result<()> {
             for (why, n) in r.rejected {
                 println!("  未匯入 {n} 筆：{why}");
             }
+        }
+        Cmd::ImportAuthority { source, latin, workers, files } => {
+            anyhow::ensure!(!files.is_empty(), "請指定至少一個檔案");
+            let r = authority_import::run(&url, &source, files, latin, workers).await?;
+            println!("讀取 {} 筆，新增 {} 筆，更新 {} 筆，{:.0} 秒", r.read, r.added, r.changed, t.elapsed().as_secs_f64());
+            for (why, n) in r.skipped {
+                println!("  未匯入 {n} 筆：{why}");
+            }
+            println!("搜尋會在背景更新；一次匯入超過 10 萬筆時，執行 reindex 比較快。");
         }
         Cmd::Reindex { workers, mem_mb } => {
             let n = index::rebuild(&url, &root, workers, mem_mb).await?;

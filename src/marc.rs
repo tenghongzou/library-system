@@ -43,6 +43,23 @@ pub fn kind_name(k: i16) -> &'static str {
 /// 權威紀錄的類別。編號存進資料庫，只能新增，不能改動。
 pub const HEADINGS: [(i16, &str); 6] = [(1, "人名"), (2, "團體"), (3, "會議"), (4, "主題"), (5, "地名"), (6, "體裁")];
 
+/// 標目欄位的類別與比對用的完整文字。書目（1XX、6XX、7XX）與權威（1XX、4XX）的後兩碼意義相同
+pub fn heading_of(tag: &str, f: &Field) -> Option<(i16, String)> {
+    if !matches!(tag.as_bytes().first(), Some(b'1' | b'4' | b'6' | b'7')) {
+        return None;
+    }
+    let (kind, codes) = match tag.get(1..3)? {
+        "00" => (1, "abcdq"),
+        "10" => (2, "abcdn"),
+        "11" => (3, "acden"),
+        "50" => (4, "ab"),
+        "51" => (5, "a"),
+        "55" => (6, "a"),
+        _ => return None,
+    };
+    Some((kind, trim(&f.join(codes)))).filter(|h| !h.1.is_empty())
+}
+
 pub fn heading_name(k: i16) -> &'static str {
     HEADINGS.iter().find(|h| h.0 == k).map_or("", |h| h.1)
 }
@@ -244,18 +261,13 @@ impl Marc {
         const SUBJECTS: &[&str] = &["600", "610", "611", "650", "651", "655"];
         let one = |f: &Field| {
             let tag = if f.tag == "880" { f.get('6')?.get(..3)? } else { &f.tag };
-            let (kind, codes) = match tag {
-                "100" | "700" | "600" => (1, "abcdq"),
-                "110" | "710" | "610" => (2, "abcdn"),
-                "111" | "711" | "611" => (3, "acden"),
-                "650" => (4, "ab"),
-                "651" => (5, "a"),
-                "655" => (6, "a"),
-                _ => return None,
-            };
-            let text = trim(&f.join(codes));
+            let (mut kind, text) = heading_of(tag, f)?;
+            // 國家、城市當作團體著者時（110 1# $aTaiwan），權威紀錄是地名
+            if kind == 2 && f.ind.starts_with('1') && !f.subs.iter().any(|s| "bcdn".contains(s.0)) {
+                kind = 5;
+            }
             let rest = f.subs.iter().filter(|s| "vxyz".contains(s.0)).map(|s| trim(&s.1)).collect::<Vec<_>>().join(" — ");
-            Some(Heading { kind, subject: tag.starts_with('6'), text, rest }).filter(|h| !h.text.is_empty())
+            Some(Heading { kind, subject: tag.starts_with('6'), text, rest })
         };
         self.linked(NAMES).chain(self.all(NAMES)).chain(self.linked(SUBJECTS)).chain(self.all(SUBJECTS)).filter_map(one).collect()
     }
@@ -304,9 +316,8 @@ impl Marc {
 pub struct Draft {
     pub kind: i16,
     pub title: String,
-    pub creator: String,
-    /// 著者是機關團體而不是個人
-    pub corporate: bool,
+    /// （類別, 名稱）。類別見 HEADINGS，0 表示還沒決定，當作人名。第一位是主要著者
+    pub authors: Vec<(i16, String)>,
     pub publisher: String,
     pub year: Option<i16>,
     pub lang: String,
@@ -314,8 +325,21 @@ pub struct Draft {
     pub number: String,
     pub extent: String,
     pub class_no: String,
-    pub subjects: Vec<String>,
+    /// （類別, 主題）。0 當作一般主題；「臺灣 -- 歷史」的後半是複分
+    pub subjects: Vec<(i16, String)>,
     pub summary: String,
+}
+
+/// 「魯迅, 1881-1936」依 MARC 的規定把生卒年拆到 $d
+fn split_dates(name: &str) -> (&str, &str) {
+    match name.rfind([',', '，']) {
+        Some(i) => {
+            let d = name[i..].trim_start_matches([',', '，', ' ']);
+            let year = d.chars().take_while(char::is_ascii_digit).count() == 4;
+            if year { (&name[..name.len() - d.len()], d) } else { (name, "") }
+        }
+        None => (name, ""),
+    }
 }
 
 impl Draft {
@@ -339,12 +363,31 @@ impl Draft {
         };
         add(if normalize_id(&self.number).len() == 8 { "022" } else { "020" }, "  ", &[('a', &self.number)]);
         add("084", "  ", &[('a', &self.class_no)]);
-        if self.corporate { add("110", "2 ", &[('a', &self.creator)]) } else { add("100", "1 ", &[('a', &self.creator)]) }
-        add("245", if self.creator.trim().is_empty() { "00" } else { "10" }, &[('a', &self.title)]);
+        let authors: Vec<_> = self.authors.iter().filter(|a| !a.1.trim().is_empty()).collect();
+        let author = |main: bool, (kind, name): &(i16, String)| {
+            let (a, d) = if matches!(kind, 0 | 1) { split_dates(name.trim()) } else { (name.trim(), "") };
+            // 國家、城市當作著者時也屬團體，第一指標為 1
+            let (tag, ind) = match kind { 2 => ("10", "2 "), 3 => ("11", "2 "), 5 => ("10", "1 "), _ => ("00", "1 ") };
+            (format!("{}{tag}", if main { 1 } else { 7 }), ind, [('a', a.to_string()), ('d', d.to_string())])
+        };
+        let mut put = |main, a| { let (t, i, s) = author(main, a); add(&t, i, &[(s[0].0, &s[0].1), (s[1].0, &s[1].1)]) };
+        authors.first().into_iter().for_each(|a| put(true, a));
+        add("245", if authors.is_empty() { "00" } else { "10" }, &[('a', &self.title)]);
         add("264", " 1", &[('b', &self.publisher), ('c', year.as_deref().unwrap_or_default())]);
         add("300", "  ", &[('a', &self.extent)]);
         add("520", "  ", &[('a', &self.summary)]);
-        self.subjects.iter().for_each(|s| add("650", " 4", &[('a', s)]));
+        for (kind, s) in &self.subjects {
+            let mut parts = s.split("--").map(str::trim);
+            let name = parts.next().unwrap_or_default();
+            let (a, d) = if *kind == 1 { split_dates(name) } else { (name, "") };
+            let (tag, ind) = match kind { 1 => ("600", "14"), 2 => ("610", "24"), 3 => ("611", "24"), 5 => ("651", " 4"), 6 => ("655", " 4"), _ => ("650", " 4") };
+            let subs: Vec<_> = [('a', a), ('d', d)].into_iter().chain(parts.map(|p| ('x', p))).collect();
+            if !a.is_empty() {
+                add(tag, ind, &subs);
+            }
+        }
+        let mut put = |main, a| { let (t, i, s) = author(main, a); add(&t, i, &[(s[0].0, &s[0].1), (s[1].0, &s[1].1)]) };
+        authors.iter().skip(1).for_each(|a| put(false, a));
         Marc { leader: format!("00000n{code}a22000007  4500"), fields }
     }
 }
@@ -380,7 +423,7 @@ pub fn normalize_id(s: &str) -> String {
 }
 
 /// 去掉 ISBD 著錄標點（「書名 /」「作者,」）
-fn trim(s: &str) -> String {
+pub fn trim(s: &str) -> String {
     s.trim().trim_end_matches([' ', '/', ':', ';', ',', '=']).to_string()
 }
 
@@ -506,13 +549,15 @@ pub mod tests {
     #[test]
     fn 簡易表單產生的紀錄可完整讀回() {
         for (k, _) in KINDS {
-            let d = Draft { kind: k as i16, title: "臺北$舊照".into(), creator: "王大明".into(), year: Some(1935), lang: "chi".into(), number: "978-957-08-0001-2".into(), class_no: "733".into(), subjects: vec!["臺北".into(), " ".into()], ..Default::default() };
+            let d = Draft { kind: k as i16, title: "臺北$舊照".into(), authors: vec![(0, "王大明".into()), (2, "臺灣總督府".into()), (1, " ".into())], year: Some(1935), lang: "chi".into(), number: "978-957-08-0001-2".into(), class_no: "733".into(), subjects: vec![(5, "臺北 -- 歷史 -- 日治時期".into()), (0, " ".into()), (1, "後藤新平, 1857-1929".into()), (0, "-- 只有複分".into())], ..Default::default() };
             let m = d.to_marc("L1");
             assert_eq!(m.control("008").unwrap().len(), 40);
             Marc::from_text(&m.to_text()).unwrap();
             let s = Marc::parse(&m.to_bytes().unwrap()).unwrap().summary().unwrap();
             assert_eq!((s.kind, s.title.as_str(), s.creator.as_deref(), s.year, s.lang.as_deref(), s.class_no.as_deref()), (k, "臺北$舊照", Some("王大明"), Some(1935), Some("chi"), Some("733")));
-            assert_eq!(s.extra.subjects, ["臺北"]);
+            assert!(m.to_text().contains("\n651 #4 $a臺北$x歷史$x日治時期\n") && m.to_text().contains("\n600 14 $a後藤新平,$d1857-1929\n"), "{}", m.to_text());
+            let h: Vec<_> = s.extra.headings.iter().map(|h| (h.kind, h.subject, h.text.as_str())).collect();
+            assert_eq!(h, [(1, false, "王大明"), (2, false, "臺灣總督府"), (5, true, "臺北"), (1, true, "後藤新平, 1857-1929")]);
         }
     }
 

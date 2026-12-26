@@ -70,10 +70,28 @@ struct NewForm {
     d: Draft,
     parent: String,
     units: String,
-    subjects: String,
     year: String,
     /// 已看過重複提醒，仍要新增
     anyway: bool,
+}
+
+/// 可逐項選類別的名稱清單
+fn names(title: &str, field: &str, hint: &str, kinds: &[i16], v: &[(i16, String)], blank: usize) -> Markup {
+    let rows = v.iter().filter(|x| !x.1.trim().is_empty()).cloned().chain(std::iter::repeat_n((0, String::new()), blank));
+    html! { fieldset.names data-use=(field) {
+        legend { (title) }
+        p.meta { (hint) }
+        @for (kind, text) in rows { div.name {
+            select name=(format!("{field}_kind")) aria-label=(format!("{title}類別")) {
+                option value="" selected[kind == 0] { "自動判斷" }
+                @for k in kinds { option value=(k) selected[*k == kind] { (heading_name(*k)) } }
+            }
+            input name=(field) value=(text) maxlength="300" list=(format!("{field}-list")) aria-label=(title);
+            small aria-live="polite" {}
+        } }
+        button.plain type="button" hidden { "再加一項" }
+        datalist id=(format!("{field}-list")) {}
+    } }
 }
 
 fn new_page(me: &Me, f: &NewForm, error: Option<&str>, dup: &[(i64, String)]) -> Markup {
@@ -91,20 +109,20 @@ fn new_page(me: &Me, f: &NewForm, error: Option<&str>, dup: &[(i64, String)]) ->
             } }
             label for="kind" { "類型" } select #kind name="kind" { (kind_options(d.kind)) }
             label for="title" { "題名" } input #title name="title" value=(d.title) required maxlength="1000";
-            label for="creator" { "作者或攝製者" } input #creator name="creator" value=(d.creator) maxlength="300";
-            label { input type="checkbox" name="corporate" checked[d.corporate]; " 作者是機關或團體" }
+            (names("作者或攝製者", "author", "第一位是主要作者。會自動對應現有的權威；沒有對應到的當作人名，機關或團體請自行選擇。", &catalog::AUTHOR_KINDS, &d.authors, if d.authors.len() > 1 { 1 } else { 2 }))
             label for="publisher" { "出版者" } input #publisher name="publisher" value=(d.publisher) maxlength="300";
             label for="year" { "年份（西元）" } input #year name="year" value=(f.year) inputmode="numeric" maxlength="4";
             label for="lang" { "語言" } select #lang name="lang" { @for l in LANGS { option value=(l) selected[l == d.lang] { (lang_name(l)) } } }
             label for="number" { "ISBN 或 ISSN" } input #number name="number" value=(d.number) maxlength="30";
             label for="class_no" { "分類號" } input #class_no name="class_no" value=(d.class_no) maxlength="100";
             label for="extent" { "頁數、尺寸或數量" } input #extent name="extent" value=(d.extent) maxlength="300" placeholder="例如：312 頁；黑白照片 24 張";
-            label for="subjects" { "主題（一行一個）" } textarea #subjects name="subjects" rows="3" { (f.subjects) }
+            (names("主題", "subject", "人物、團體、地名也填在這裡。沒有對應到權威的當作一般主題。複分用 -- 隔開，例如「臺灣 -- 歷史」。", &catalog::SUBJECT_KINDS, &d.subjects, if d.subjects.len() > 2 { 1 } else { 3 }))
             label for="summary" { "內容說明" } textarea #summary name="summary" rows="4" maxlength="3000" { (d.summary) }
             label for="parent" { "上層書目編號（屬於某個全宗或系列時填）" } input #parent name="parent" value=(f.parent) inputmode="numeric";
             label for="units" { "整批數量（不逐件登錄時填，例如一箱 5,000 張照片）" } input #units name="units" value=(f.units) inputmode="numeric";
             button { "建立" }
         }
+        script { (maud::PreEscaped(include_str!("catalog_new.js"))) }
     })
 }
 
@@ -118,21 +136,22 @@ pub async fn new_form(Extension(me): User, Query(q): Query<NewQuery>) -> Markup 
 }
 
 pub async fn create(State(a): S, Extension(me): User, Form(raw): Raw) -> Result<Response, Fail> {
-    let mut f = NewForm::default();
+    let (mut f, mut pending) = (NewForm::default(), 0i16);
     for (k, v) in raw {
         let v = v.trim().to_string();
         match k.as_str() {
             "kind" => f.d.kind = v.parse().unwrap_or(0),
             "title" => f.d.title = v,
-            "creator" => f.d.creator = v,
-            "corporate" => f.d.corporate = true,
+            // 類別欄位在名稱欄位之前送出，先存著等名稱
+            "author_kind" | "subject_kind" => pending = v.parse().unwrap_or(0),
+            "author" => f.d.authors.push((std::mem::take(&mut pending), v)),
+            "subject" => f.d.subjects.push((std::mem::take(&mut pending), v)),
             "publisher" => f.d.publisher = v,
             "year" => f.year = v,
             "lang" => f.d.lang = LANGS.iter().find(|l| **l == v).map_or("und", |l| l).into(),
             "number" => f.d.number = v,
             "class_no" => f.d.class_no = v,
             "extent" => f.d.extent = v,
-            "subjects" => f.subjects = v,
             "summary" => f.d.summary = v,
             "parent" => f.parent = v,
             "units" => f.units = v,
@@ -140,7 +159,11 @@ pub async fn create(State(a): S, Extension(me): User, Form(raw): Raw) -> Result<
             _ => {}
         }
     }
-    f.d.subjects = f.subjects.lines().map(str::to_string).collect();
+    f.d.authors.retain(|a| !a.1.is_empty());
+    f.d.subjects.retain(|a| !a.1.is_empty());
+    if f.d.authors.len() + f.d.subjects.len() > 100 {
+        return Err(Fail(StatusCode::UNPROCESSABLE_ENTITY, "作者與主題合計最多 100 項".into()));
+    }
     if !f.anyway && !f.d.number.is_empty() {
         let (_, hits) = find(&a, &Params { q: normalize_id(&f.d.number), ..Default::default() }).await?;
         if !hits.is_empty() {
@@ -244,7 +267,7 @@ async fn record_page(a: &App, me: &Me, id: i64, v: &View, msg: Msg<'_>, form: Op
                 ul { @for x in &versions { li { a href=(format!("?version={}", x.get::<_, i64>(0))) { (x.get::<_, chrono::NaiveDateTime>(1).format("%Y-%m-%d %H:%M:%S")) " 以前" } "，由" (x.get::<_, Option<String>>(2).unwrap_or("主機指令".into())) "修改" } } }
             } }
         }
-        @if !r.deleted && !heads.is_empty() { details {
+        @if !r.deleted && !heads.is_empty() { details open[v.done.as_deref() == Some("created")] {
             summary { "作者與主題的權威" }
             table { tbody { @for h in &heads { tr {
                 td { (h.text) } td { (heading_name(h.kind)) }

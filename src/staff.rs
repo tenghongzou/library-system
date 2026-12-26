@@ -405,7 +405,7 @@ mod tests {
             ("GET", "/audit", AUDIT, ""),
             ("GET", "/catalog", CATALOG, ""), ("GET", "/catalog/new", CATALOG, ""), ("POST", "/catalog/new", CATALOG, "title="), ("GET", "/catalog/1", CATALOG, ""), ("POST", "/catalog/1", CATALOG, "text=x"),
             ("POST", "/catalog/999/delete", CATALOG, ""), ("POST", "/catalog/999/restore", CATALOG, ""), ("POST", "/catalog/1/items", CATALOG, "barcodes="), ("GET", "/items/1", CATALOG, ""), ("POST", "/items/1", CATALOG, "barcode="),
-            ("GET", "/authority", CATALOG, ""), ("GET", "/authority/new", CATALOG, ""), ("POST", "/authority/new", CATALOG, "kind=1"), ("GET", "/authority/999", CATALOG, ""), ("POST", "/authority/999", CATALOG, "kind=1"), ("POST", "/authority/999/delete", CATALOG, ""),
+            ("GET", "/api/authority?q=a", CATALOG, ""), ("GET", "/authority", CATALOG, ""), ("GET", "/authority/new", CATALOG, ""), ("POST", "/authority/new", CATALOG, "kind=1"), ("GET", "/authority/999", CATALOG, ""), ("POST", "/authority/999", CATALOG, "kind=1"), ("POST", "/authority/999/delete", CATALOG, ""),
         ];
         for (m, path, _, body) in routes {
             let api = path.starts_with("/api");

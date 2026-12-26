@@ -3,7 +3,7 @@ use crate::{
     auth::{AUDIT, Me}, authority::{self, Authority}, catalog_page::user_error, circ::CircError, index::Params, marc::{HEADINGS, heading_name},
     staff::{User, notice, page}, text::heading_key, web::{App, Fail, S, comma, count},
 };
-use axum::{Extension, Form, extract::{Path, Query, State}, http::StatusCode, response::{IntoResponse, Redirect, Response}};
+use axum::{Extension, Form, Json, extract::{Path, Query, State}, http::StatusCode, response::{IntoResponse, Redirect, Response}};
 use maud::{Markup, html};
 use serde::Deserialize;
 use std::sync::Arc;
@@ -43,6 +43,29 @@ pub async fn list(State(a): S, Extension(me): User, Query(s): Query<Search>) -> 
             @if rows.len() == 50 { p { "只列出前 50 筆，請多輸入幾個字縮小範圍。" } }
         }
     }))
+}
+
+#[derive(Deserialize)]
+pub struct Suggest {
+    #[serde(default)]
+    q: String,
+    #[serde(default, rename = "use")]
+    usage: String,
+}
+/// 簡易編目表單的名稱建議
+pub async fn suggest(State(a): S, Query(s): Query<Suggest>) -> Result<Json<Vec<serde_json::Value>>, Fail> {
+    let key = heading_key(&s.q);
+    if key.is_empty() {
+        return Ok(Json(vec![]));
+    }
+    let kinds: &[i16] = if s.usage == "author" { &crate::catalog::AUTHOR_KINDS } else { &crate::catalog::SUBJECT_KINDS };
+    let c = a.pool.get().await?;
+    // 完全相同的寫法一定排在最前面
+    let q = c.prepare_cached(
+        "SELECT m.kind, m.text, p.text FROM (SELECT * FROM authority_name WHERE key LIKE $1 || '%' AND kind = ANY($2) ORDER BY key LIMIT 12) m
+         JOIN authority_name p ON p.authority_id = m.authority_id AND p.preferred ORDER BY m.key").await?;
+    let rows = c.query(&q, &[&key, &kinds]).await?;
+    Ok(Json(rows.iter().map(|r| serde_json::json!({ "kind": r.get::<_, i16>(0), "label": heading_name(r.get(0)), "match": r.get::<_, String>(1), "name": r.get::<_, String>(2) })).collect()))
 }
 
 fn form(a: &Authority, conflict: bool) -> Markup {
@@ -112,7 +135,7 @@ async fn edit_page(s: &Arc<App>, me: &Me, id: i64, typed: Option<&Authority>, ms
     Ok(page(me, &now.preferred, html! {
         p { a href="/authority" { "回權威控制" } }
         h1 { (now.preferred) }
-        p.meta { (heading_name(now.kind)) " · " a href=(format!("/?auth={id}")) { "相關書目 " (comma(n as i64)) " 筆" }
+        p.meta { (heading_name(now.kind)) @if let Some((s, n)) = &now.origin { " · 來源 " (s) " " (n) } " · " a href=(format!("/?auth={id}")) { "相關書目 " (comma(n as i64)) " 筆" }
             @if me.has(AUDIT) { " · " a href=(format!("/audit?target=a{id}")) { "操作紀錄" } } }
         (notice(msg))
         form.narrow method="post" action=(format!("/authority/{id}")) autocomplete="off" { (form(typed.unwrap_or(&now), conflict)) button { "儲存" } }

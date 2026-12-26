@@ -36,7 +36,7 @@ fn rows(src: &'static str) -> impl Iterator<Item = (char, Vec<char>)> {
 /// 繁體與異體字 → 簡體，只用來讓各種寫法互相比對得到
 static TO_SIMP: LazyLock<HashMap<char, char>> = LazyLock::new(|| rows(TS).filter_map(|(k, v)| Some((k, *v.first()?))).collect());
 
-fn is_cjk(c: char) -> bool {
+pub fn is_cjk(c: char) -> bool {
     matches!(c, '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' | '\u{20000}'..='\u{3FFFF}')
 }
 

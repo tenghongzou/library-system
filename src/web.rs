@@ -101,6 +101,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/circ/checkin", post(checkin))
         .route("/api/circ/renew", post(renew))
         .route("/api/circ/patrons/{card}", get(patron)), Some(auth::CIRC), true);
+    let names = need(Router::new().route("/api/authority", get(authp::suggest)), Some(auth::CATALOG), true);
     let desk = need(Router::new().route("/desk", get(desk)), Some(auth::CIRC), false);
     let admin = need(Router::new()
         .route("/staff", get(staff::list).post(staff::add))
@@ -127,7 +128,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/search", get(api_search))
         .route("/api/record/{id}/marc", get(raw_marc))
         .route("/healthz", get(health))
-        .merge(api).merge(desk).merge(catalog).merge(admin).merge(audit).merge(own)
+        .merge(api).merge(names).merge(desk).merge(catalog).merge(admin).merge(audit).merge(own)
         .layer(middleware::from_fn(staff::gate))
         .layer(middleware::map_response(security_headers))
         .with_state(app)

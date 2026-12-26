@@ -23,12 +23,16 @@ impl Report {
     }
 }
 
-fn read_batches(path: &Path, tx: &crossbeam_channel::Sender<Vec<Vec<u8>>>) -> Result<()> {
+/// 開啟檔案，自動辨識 .gz
+pub fn open(path: &Path) -> Result<Box<dyn BufRead>> {
     let mut head = [0u8; 2];
+    let gz = std::fs::File::open(path)?.read_exact(&mut head).is_ok() && head == [0x1F, 0x8B];
     let f = std::fs::File::open(path)?;
-    let gz = (&f).read_exact(&mut head).is_ok() && head == [0x1F, 0x8B];
-    let f = std::fs::File::open(path)?;
-    let mut r: Box<dyn BufRead> = if gz { Box::new(BufReader::with_capacity(1 << 20, MultiGzDecoder::new(f))) } else { Box::new(BufReader::with_capacity(1 << 20, f)) };
+    Ok(if gz { Box::new(BufReader::with_capacity(1 << 20, MultiGzDecoder::new(f))) } else { Box::new(BufReader::with_capacity(1 << 20, f)) })
+}
+
+fn read_batches(path: &Path, tx: &crossbeam_channel::Sender<Vec<Vec<u8>>>) -> Result<()> {
+    let mut r = open(path)?;
     let mut batch = Vec::with_capacity(BATCH);
     loop {
         let mut raw = vec![];

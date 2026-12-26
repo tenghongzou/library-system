@@ -13,6 +13,8 @@ pub struct Authority {
     pub variants: Vec<String>,
     pub note: String,
     pub stamp: String,
+    /// 匯入來源與控制號；館員自建的為空
+    pub origin: Option<(String, String)>,
 }
 pub type Map = HashMap<(i16, String), Arc<Authority>>;
 
@@ -39,8 +41,8 @@ pub fn of<'a>(m: &'a Map, h: &Heading) -> Option<&'a Arc<Authority>> {
 }
 
 pub async fn load(c: &impl GenericClient, id: i64) -> Res<Authority> {
-    let r = c.query_opt("SELECT kind, note, updated_at::text FROM authority WHERE id = $1", &[&id]).await?.ok_or(NotFound("查無此權威紀錄"))?;
-    let mut a = Authority { id, kind: r.get(0), note: r.get(1), stamp: r.get(2), ..Default::default() };
+    let r = c.query_opt("SELECT kind, note, updated_at::text, source, control_no FROM authority WHERE id = $1", &[&id]).await?.ok_or(NotFound("查無此權威紀錄"))?;
+    let mut a = Authority { id, kind: r.get(0), note: r.get(1), stamp: r.get(2), origin: r.get::<_, Option<String>>(3).zip(r.get(4)), ..Default::default() };
     for r in c.query("SELECT preferred, text FROM authority_name WHERE authority_id = $1 ORDER BY key", &[&id]).await? {
         if r.get(0) { a.preferred = r.get(1) } else { a.variants.push(r.get(1)) }
     }
@@ -76,6 +78,13 @@ fn names(a: &Authority) -> Res<Names> {
 
 async fn enqueue(tx: &Transaction<'_>, kind: i16, keys: &[&String]) -> Res<()> {
     tx.execute("INSERT INTO authority_queue (kind, key) SELECT $1, k FROM unnest($2::text[]) k ORDER BY k ON CONFLICT (kind, key) DO UPDATE SET token = excluded.token", &[&kind, &keys]).await?;
+    Ok(())
+}
+
+/// 刪除權威，並記下匯入來源的控制號，重新匯入時才不會復活
+async fn retire(tx: &Transaction<'_>, ids: &[i64]) -> Res<()> {
+    tx.execute("INSERT INTO authority_skip SELECT source, control_no FROM authority WHERE id = ANY($1) AND control_no IS NOT NULL ON CONFLICT DO NOTHING", &[&ids]).await?;
+    tx.execute("DELETE FROM authority WHERE id = ANY($1)", &[&ids]).await?;
     Ok(())
 }
 
@@ -123,12 +132,12 @@ pub async fn save(pool: &Pool, by: &By, a: &Authority, merge: bool) -> Res<i64> 
         return Ok(a.id);
     }
     let gone: Vec<i64> = merged.iter().map(|m| m.id).collect();
-    tx.execute("DELETE FROM authority WHERE id = ANY($1)", &[&gone]).await?;
+    retire(&tx, &gone).await?;
     let id: i64 = match old {
         None => tx.query_one("INSERT INTO authority (kind, note) VALUES ($1, $2) RETURNING id", &[&a.kind, &note]).await?.get(0),
         Some(_) => {
             tx.execute("DELETE FROM authority_name WHERE authority_id = $1", &[&a.id]).await?;
-            tx.execute("UPDATE authority SET note = $2, updated_at = clock_timestamp() WHERE id = $1", &[&a.id, &note]).await?;
+            tx.execute("UPDATE authority SET note = $2, edited = true, updated_at = clock_timestamp() WHERE id = $1", &[&a.id, &note]).await?;
             a.id
         }
     };
@@ -165,7 +174,7 @@ pub async fn delete(pool: &Pool, by: &By, id: i64) -> Res<()> {
     let a = load(&*tx, id).await?;
     let n = names(&a)?;
     enqueue(&tx, a.kind, &n.keys().collect::<Vec<_>>()).await?;
-    tx.execute("DELETE FROM authority WHERE id = $1", &[&id]).await?;
+    retire(&tx, &[id]).await?;
     // 權威刪除後無法還原，把所有寫法記下來，需要時可以重建
     auth::log(&tx, by, "auth_delete", &format!("a{id}"), &format!("{}；其他寫法：{}", a.preferred, a.variants.join("、"))).await?;
     Ok(tx.commit().await?)
