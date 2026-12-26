@@ -1,10 +1,8 @@
 const $ = id => document.getElementById(id), f = $('f');
-$('token').value = sessionStorage.getItem('token') || '';
 const act = () => f.elements.act.value;
 f.addEventListener('change', () => { $('cardrow').hidden = act() !== 'checkout'; });
 f.addEventListener('submit', async e => {
   e.preventDefault();
-  sessionStorage.setItem('token', $('token').value);
   const code = $('barcode').value.trim(), a = act(), li = document.createElement('li');
   // 掃描槍連續刷，先清空並保持游標，不等伺服器回應
   $('barcode').value = ''; $('barcode').focus();
@@ -12,7 +10,7 @@ f.addEventListener('submit', async e => {
   try {
     const r = await fetch('/api/circ/' + a, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + $('token').value },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ card: $('card').value.trim(), barcode: code }),
     });
     const d = await r.json();

@@ -5,11 +5,11 @@ body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.65 "Noto Sans TC"
 .wrap{max-width:1080px;margin:auto;padding:0 20px}
 header{border-bottom:1px solid var(--line)}header .wrap{display:flex;justify-content:space-between;align-items:center;min-height:56px}
 .brand{font-weight:700;text-decoration:none;color:var(--fg)}
-main{padding-block:28px 64px}
+main.wrap{padding-block:28px 64px}
 a{color:var(--acc);text-underline-offset:3px}
 h1{font-size:1.5rem;line-height:1.35;margin:0 0 12px;overflow-wrap:anywhere}h2{font-size:1.05rem;margin:24px 0 8px}
 label{display:block;margin:12px 0 4px}
-input:not([type=radio]):not([type=hidden]){width:100%;font:inherit;padding:9px 12px;border:1px solid var(--mut);border-radius:6px;background:transparent;color:inherit}
+input:not([type=radio],[type=checkbox],[type=hidden]),select{width:100%;font:inherit;padding:9px 12px;border:1px solid var(--mut);border-radius:6px;background:var(--bg);color:inherit}
 button{font:inherit;padding:9px 20px;border:0;border-radius:6px;background:var(--acc);color:var(--bg);cursor:pointer;white-space:nowrap}
 :focus-visible{outline:3px solid var(--acc);outline-offset:2px}
 .row{display:flex;gap:8px}.search{margin-bottom:24px}
@@ -25,5 +25,8 @@ table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:7px 12px
 .marc{font-size:.88rem}.scroll{overflow-x:auto}
 dl{display:grid;grid-template-columns:max-content 1fr;gap:4px 20px}dt{color:var(--mut)}dd{margin:0}
 fieldset{border:1px solid var(--line);border-radius:6px;margin:16px 0}fieldset label{display:inline-block;margin:4px 20px 4px 0}
-#f{max-width:460px}#f button{margin-top:16px}
+.narrow{max-width:460px}.narrow button{margin-top:16px}
+nav{display:flex;flex-wrap:wrap;align-items:center;gap:4px 20px}header .wrap{gap:20px;padding-block:8px}.plain{background:none;color:var(--acc);padding:0;text-decoration:underline;text-underline-offset:3px}
+.filter{display:flex;flex-wrap:wrap;gap:0 16px;align-items:end;margin-bottom:20px}.filter div{flex:1 1 180px}.filter button{margin-top:12px}
+.secret{font:600 1.5rem/1.5 Consolas,ui-monospace,monospace;overflow-wrap:anywhere}.time{white-space:nowrap;font-variant-numeric:tabular-nums}
 @media(max-width:720px){.cols{grid-template-columns:minmax(0,1fr)}aside{order:2}}

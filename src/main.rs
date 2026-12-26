@@ -1,9 +1,11 @@
+mod auth;
 mod bench;
 mod circ;
 mod db;
 mod import;
 mod index;
 mod marc;
+mod staff;
 mod text;
 mod web;
 
@@ -49,10 +51,9 @@ enum Cmd {
     Serve {
         #[arg(long, env = "LIBRARY_LISTEN", default_value = "127.0.0.1:8095")]
         listen: String,
-        /// 流通 API 的館員權杖，至少 32 字元
-        #[arg(long, env = "LIBRARY_STAFF_TOKEN", hide_env_values = true)]
-        staff_token: String,
     },
+    /// 建立管理員帳號並印出臨時密碼；帳號已存在時重設密碼、解除停用並補齊權限
+    Admin { username: String },
     /// 灌入合成書目與館藏（只能用在沒有館藏的資料庫）
     Seed {
         #[arg(long)]
@@ -93,7 +94,15 @@ async fn main() -> Result<()> {
             println!("已索引 {n} 筆書目，{:.0} 秒", t.elapsed().as_secs_f64());
         }
         Cmd::Stat => db::refresh_stat(&mut db::connect(&url).await?).await?,
-        Cmd::Serve { listen, staff_token } => web::serve(&url, &root, &listen, staff_token).await?,
+        Cmd::Serve { listen } => web::serve(&url, &root, &listen).await?,
+        Cmd::Admin { username } => {
+            db::migrate(&url).await?;
+            match auth::bootstrap(&db::pool(&url, 2)?, &username).await {
+                Ok(pw) => println!("帳號：{username}\n臨時密碼：{pw}\n首次登入後會要求更改密碼。"),
+                Err(circ::CircError::Denied(m) | circ::CircError::NotFound(m)) => anyhow::bail!(m),
+                Err(circ::CircError::Internal(m)) => anyhow::bail!(m),
+            }
+        }
         Cmd::Seed { records, items, workers } => bench::seed(&url, records, items, workers).await?,
         Cmd::Bench { clients, secs } => {
             let pool = db::pool(&url, clients)?;

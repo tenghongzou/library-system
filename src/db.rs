@@ -3,7 +3,7 @@ use anyhow::{Context, Result};
 use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod};
 use tokio_postgres::{Client, NoTls};
 
-const MIGRATIONS: &[(i32, &str)] = &[(1, include_str!("../migrations/001_init.sql"))];
+const MIGRATIONS: &[(i32, &str)] = &[(1, include_str!("../migrations/001_init.sql")), (2, include_str!("../migrations/002_staff.sql"))];
 
 pub fn pool(url: &str, size: usize) -> Result<Pool> {
     let cfg: tokio_postgres::Config = url.parse().context("DATABASE_URL 格式錯誤")?;
@@ -36,19 +36,19 @@ pub async fn migrate(url: &str) -> Result<()> {
     ensure_partitions(&c).await
 }
 
-/// 預先建立本月與後兩個月的借閱歷史分割。漏建時資料會落到 default 分割，不會遺失。
+/// 預先建立本月與後兩個月的借閱歷史與稽核分割。漏建時資料會落到 default 分割，不會遺失。
 pub async fn ensure_partitions(c: &Client) -> Result<()> {
     c.batch_execute(
-        "DO $$ DECLARE m date; BEGIN
+        "DO $$ DECLARE m date; t text; BEGIN
            PERFORM pg_advisory_xact_lock(727002);
-           FOR i IN 0..2 LOOP
+           FOREACH t IN ARRAY ARRAY['loan_history', 'audit'] LOOP FOR i IN 0..2 LOOP
              m := date_trunc('month', now())::date + make_interval(months => i);
-             EXECUTE format('CREATE TABLE IF NOT EXISTS loan_history_%s PARTITION OF loan_history FOR VALUES FROM (%L) TO (%L)',
-                            to_char(m, 'YYYYMM'), m, m + interval '1 month');
-           END LOOP; END $$",
+             EXECUTE format('CREATE TABLE IF NOT EXISTS %I PARTITION OF %I FOR VALUES FROM (%L) TO (%L)',
+                            t || to_char(m, '_YYYYMM'), t, m, m + interval '1 month');
+           END LOOP; END LOOP; END $$",
     )
     .await
-    .context("建立借閱歷史分割失敗")
+    .context("建立每月分割失敗")
 }
 
 pub async fn refresh_stat(c: &mut Client) -> Result<()> {

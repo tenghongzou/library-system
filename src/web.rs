@@ -1,31 +1,43 @@
 //! 公開查詢網站（OPAC）、流通櫃檯與 JSON API。
-use crate::{circ::{self, CircError}, db, index::{Engine, Found, MAX_PAGE, PAGE, Params}, marc::{Marc, kind_name}};
-use anyhow::{Result, ensure};
+use crate::{auth, circ::{self, CircError}, db, index::{Engine, Found, MAX_PAGE, PAGE, Params}, marc::{Marc, kind_name}, staff::{self, Guard, User}};
+use anyhow::Result;
 use axum::{
-    Json, Router,
-    extract::{Path, Query, Request, State},
+    Extension, Json, Router,
+    extract::{Path, Query, State},
     http::{StatusCode, header},
-    middleware::{self, Next},
+    middleware,
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use deadpool_postgres::Pool;
 use maud::{DOCTYPE, Markup, PreEscaped, html};
 use serde::{Deserialize, Serialize};
-use std::{sync::Arc, time::Duration};
-use subtle::ConstantTimeEq;
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::sync::Semaphore;
 
-struct App {
-    pool: Pool,
+pub struct App {
+    pub pool: Pool,
     engine: Engine,
-    token: String,
     /// 查詢吃 CPU，超過核心數的同時查詢只會互相拖慢，讓它們排隊
     slots: Semaphore,
 }
-type S = State<Arc<App>>;
+impl App {
+    pub fn new(pool: Pool, engine: Engine) -> Self {
+        App { pool, engine, slots: Semaphore::new(std::thread::available_parallelism().map_or(4, |n| n.get())) }
+    }
+}
+pub type S = State<Arc<App>>;
 
-struct Fail(StatusCode, String);
+pub struct Fail(pub StatusCode, pub String);
+impl From<CircError> for Fail {
+    fn from(e: CircError) -> Self {
+        match e {
+            CircError::Denied(m) => Fail(StatusCode::CONFLICT, m.into()),
+            CircError::NotFound(m) => Fail(StatusCode::NOT_FOUND, m.into()),
+            CircError::Internal(m) => m.into(),
+        }
+    }
+}
 impl<E: std::fmt::Display> From<E> for Fail {
     fn from(e: E) -> Self {
         tracing::error!("{e}");
@@ -38,10 +50,9 @@ impl IntoResponse for Fail {
     }
 }
 
-pub async fn serve(url: &str, root: &std::path::Path, listen: &str, token: String) -> Result<()> {
-    ensure!(token.len() >= 32, "LIBRARY_STAFF_TOKEN 至少要 32 字元");
+pub async fn serve(url: &str, root: &std::path::Path, listen: &str) -> Result<()> {
     db::migrate(url).await?;
-    let app = Arc::new(App { pool: db::pool(url, 32)?, engine: Engine::new(root)?, token, slots: Semaphore::new(std::thread::available_parallelism()?.get()) });
+    let app = Arc::new(App::new(db::pool(url, 32)?, Engine::new(root)?));
     // 先載入詞典，第一位使用者才不用等
     tokio::task::spawn_blocking(|| crate::text::query_units("暖機")).await?;
 
@@ -69,29 +80,44 @@ pub async fn serve(url: &str, root: &std::path::Path, listen: &str, token: Strin
             if let Err(e) = r.await {
                 tracing::error!("{e:#}");
             }
+            if let Err(e) = auth::purge_sessions(&bg.pool).await {
+                tracing::error!("清除過期登入失敗：{e:?}");
+            }
         }
     });
 
-    let staff = Router::new()
-        .route("/checkout", post(checkout))
-        .route("/checkin", post(checkin))
-        .route("/renew", post(renew))
-        .route("/patrons/{card}", get(patron))
-        .layer(middleware::from_fn_with_state(app.clone(), auth));
-    let r = Router::new()
-        .route("/", get(home))
-        .route("/record/{id}", get(record))
-        .route("/desk", get(desk))
-        .route("/api/search", get(api_search))
-        .route("/api/record/{id}/marc", get(raw_marc))
-        .nest("/api/circ", staff)
-        .route("/healthz", get(health))
-        .layer(middleware::map_response(security_headers))
-        .with_state(app);
     let l = tokio::net::TcpListener::bind(listen).await?;
     tracing::info!("服務啟動於 http://{listen}");
-    axum::serve(l, r).with_graceful_shutdown(async { drop(tokio::signal::ctrl_c().await) }).await?;
+    axum::serve(l, router(app).into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(async { drop(tokio::signal::ctrl_c().await) }).await?;
     Ok(())
+}
+
+pub fn router(app: Arc<App>) -> Router {
+    // 館員功能一律放進以下某一組，新增路由就不會漏掉權限檢查
+    let need = |r: Router<Arc<App>>, role, api| r.route_layer(middleware::from_fn_with_state(Guard { app: app.clone(), role, api }, staff::guard));
+    let api = need(Router::new()
+        .route("/api/circ/checkout", post(checkout))
+        .route("/api/circ/checkin", post(checkin))
+        .route("/api/circ/renew", post(renew))
+        .route("/api/circ/patrons/{card}", get(patron)), Some(auth::CIRC), true);
+    let desk = need(Router::new().route("/desk", get(desk)), Some(auth::CIRC), false);
+    let admin = need(Router::new()
+        .route("/staff", get(staff::list).post(staff::add))
+        .route("/staff/{id}", get(staff::edit_form).post(staff::edit))
+        .route("/staff/{id}/reset", post(staff::reset)), Some(auth::ADMIN), false);
+    let audit = need(Router::new().route("/audit", get(staff::audit)), Some(auth::AUDIT), false);
+    let own = need(Router::new().route("/account", get(staff::account).post(staff::change)).route("/logout", post(staff::logout)), None, false);
+    Router::new()
+        .route("/", get(home))
+        .route("/record/{id}", get(record))
+        .route("/login", get(staff::login_form).post(staff::login))
+        .route("/api/search", get(api_search))
+        .route("/api/record/{id}/marc", get(raw_marc))
+        .route("/healthz", get(health))
+        .merge(api).merge(desk).merge(admin).merge(audit).merge(own)
+        .layer(middleware::from_fn(staff::gate))
+        .layer(middleware::map_response(security_headers))
+        .with_state(app)
 }
 
 async fn security_headers(mut r: Response) -> Response {
@@ -100,14 +126,6 @@ async fn security_headers(mut r: Response) -> Response {
     h.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
     h.insert(header::REFERRER_POLICY, "same-origin".parse().unwrap());
     r
-}
-
-async fn auth(State(a): S, req: Request, next: Next) -> Response {
-    let given = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()?.strip_prefix("Bearer ")).unwrap_or_default();
-    if !bool::from(given.as_bytes().ct_eq(a.token.as_bytes())) {
-        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "館員權杖錯誤" }))).into_response();
-    }
-    next.run(req).await
 }
 
 async fn health(State(a): S) -> Result<Json<serde_json::Value>, Fail> {
@@ -137,17 +155,17 @@ struct Out {
 struct Code {
     barcode: String,
 }
-async fn checkout(State(a): S, Json(b): Json<Out>) -> Response {
-    circ_reply(circ::checkout(&a.pool, b.card.trim(), b.barcode.trim()).await)
+async fn checkout(State(a): S, Extension(me): User, Json(b): Json<Out>) -> Response {
+    circ_reply(circ::checkout(&a.pool, &me.by, b.card.trim(), b.barcode.trim()).await)
 }
-async fn checkin(State(a): S, Json(b): Json<Code>) -> Response {
-    circ_reply(circ::checkin(&a.pool, b.barcode.trim()).await)
+async fn checkin(State(a): S, Extension(me): User, Json(b): Json<Code>) -> Response {
+    circ_reply(circ::checkin(&a.pool, &me.by, b.barcode.trim()).await)
 }
-async fn renew(State(a): S, Json(b): Json<Code>) -> Response {
-    circ_reply(circ::renew(&a.pool, b.barcode.trim()).await)
+async fn renew(State(a): S, Extension(me): User, Json(b): Json<Code>) -> Response {
+    circ_reply(circ::renew(&a.pool, &me.by, b.barcode.trim()).await)
 }
-async fn patron(State(a): S, Path(card): Path<String>) -> Response {
-    circ_reply(circ::patron(&a.pool, card.trim()).await)
+async fn patron(State(a): S, Extension(me): User, Path(card): Path<String>) -> Response {
+    circ_reply(circ::patron(&a.pool, &me.by, card.trim()).await)
 }
 
 #[derive(Serialize)]
@@ -221,7 +239,7 @@ fn lang_name(l: &str) -> &str {
     }
 }
 
-fn encode(s: &str) -> String {
+pub fn encode(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
@@ -239,6 +257,10 @@ fn link(p: &Params) -> String {
 }
 
 fn page(title: &str, body: Markup) -> Markup {
+    layout(title, html! { a href="/login" { "館員登入" } }, body)
+}
+
+pub fn layout(title: &str, nav: Markup, body: Markup) -> Markup {
     html! {
         (DOCTYPE)
         html lang="zh-Hant" {
@@ -249,7 +271,7 @@ fn page(title: &str, body: Markup) -> Markup {
                 style { (PreEscaped(include_str!("style.css"))) }
             }
             body {
-                header { div.wrap { a.brand href="/" { "館藏查詢" } nav { a href="/desk" { "流通櫃檯" } } } }
+                header { div.wrap { a.brand href="/" { "館藏查詢" } nav { (nav) } } }
                 main.wrap { (body) }
             }
         }
@@ -414,11 +436,10 @@ async fn raw_marc(State(a): S, Path(id): Path<i64>) -> Result<Response, Fail> {
     Ok(([(header::CONTENT_TYPE, "application/marc".to_string()), (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{id}.mrc\""))], m).into_response())
 }
 
-async fn desk() -> Markup {
-    page("流通櫃檯", html! {
+async fn desk(Extension(me): User) -> Markup {
+    staff::page(&me, "流通櫃檯", html! {
         h1 { "流通櫃檯" }
-        form #f autocomplete="off" {
-            label for="token" { "館員權杖" } input #token type="password" required;
+        form.narrow #f autocomplete="off" {
             fieldset { legend { "作業" }
                 label { input type="radio" name="act" value="checkout" checked; " 借書" }
                 label { input type="radio" name="act" value="checkin"; " 還書" }

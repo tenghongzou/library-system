@@ -187,13 +187,13 @@ pub async fn circulation(pool: &Pool, clients: usize, secs: u64) -> Result<()> {
                 let code = barcode(1 + (mix(salt + n) % max as u64) as i64);
                 let card = format!("S{}", 1 + (me * 1000 + n as usize % 1000) % 200_000);
                 let t = Instant::now();
-                match circ::checkout(&pool, &card, &code).await {
+                match circ::checkout(&pool, &Default::default(), &card, &code).await {
                     Ok(_) => out.push(t.elapsed()),
                     Err(CircError::Denied(_)) => { denied += 1; continue }
                     Err(e) => anyhow::bail!("{e:?}"),
                 }
                 let t = Instant::now();
-                circ::checkin(&pool, &code).await.map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                circ::checkin(&pool, &Default::default(), &code).await.map_err(|e| anyhow::anyhow!("{e:?}"))?;
                 back.push(t.elapsed());
             }
             Ok((out, back, denied))
