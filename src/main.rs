@@ -74,7 +74,7 @@ enum Cmd {
 #[tokio::main]
 async fn main() -> Result<()> {
     dotenvy::dotenv().ok();
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,tantivy=warn".into());
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,tantivy=warn,tokio_postgres=warn".into());
     tracing_subscriber::fmt().with_env_filter(filter).init();
     let Cli { database_url: url, data, cmd } = Cli::parse();
     let (root, t) = (data.join("index"), Instant::now());

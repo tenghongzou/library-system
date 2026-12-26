@@ -39,7 +39,7 @@ pub async fn seed(url: &str, records: i64, items: i64, workers: usize) -> Result
     let t = Instant::now();
     // 大量載入時先拿掉索引與外鍵，載完再建，比逐列維護快得多
     c.batch_execute("ALTER TABLE loan DROP CONSTRAINT loan_item_id_fkey; ALTER TABLE item DROP CONSTRAINT item_record_fk, DROP CONSTRAINT item_branch_fk, DROP CONSTRAINT item_pkey;
-                     DROP INDEX item_barcode, item_record, record_control, record_parent; ALTER TABLE record DROP CONSTRAINT record_parent_id_fkey;").await?;
+                     DROP INDEX item_barcode, item_record, record_control, record_parent; ALTER TABLE record DROP CONSTRAINT record_parent_id_fkey, DROP CONSTRAINT record_pkey;").await?;
 
     const CHUNK: i64 = 200_000;
     let next = Arc::new(AtomicUsize::new(0));
@@ -134,21 +134,25 @@ pub async fn seed(url: &str, records: i64, items: i64, workers: usize) -> Result
     println!("館藏 {items} 件：{:.0} 秒", t.elapsed().as_secs_f64());
 
     let t = Instant::now();
-    let build = ["ALTER TABLE item ADD PRIMARY KEY (id)", "CREATE UNIQUE INDEX item_barcode ON item (barcode)", "CREATE INDEX item_record ON item (record_id, id)",
-        "CREATE UNIQUE INDEX record_control ON record (source, control_no)", "CREATE INDEX record_parent ON record (parent_id, id) WHERE parent_id IS NOT NULL"];
-    // item 主鍵要獨占鎖，先單獨做；其餘可同時建
-    c.batch_execute(build[0]).await?;
-    let mut tasks = vec![];
-    for sql in build.into_iter().skip(1) {
-        let c = db::connect(url).await?;
-        tasks.push(tokio::spawn(async move { c.batch_execute(sql).await }));
-    }
-    for t in tasks {
-        t.await??;
+    // 主鍵要獨占各自的資料表，兩張表可以同時做；其餘索引再一起建
+    let steps: [&[&'static str]; 2] = [
+        &["ALTER TABLE item ADD PRIMARY KEY (id)", "ALTER TABLE record ADD PRIMARY KEY (id)"],
+        &["CREATE UNIQUE INDEX item_barcode ON item (barcode)", "CREATE INDEX item_record ON item (record_id, id)",
+          "CREATE UNIQUE INDEX record_control ON record (source, control_no)", "CREATE INDEX record_parent ON record (parent_id, id) WHERE parent_id IS NOT NULL"],
+    ];
+    for step in steps {
+        let mut tasks = vec![];
+        for sql in step {
+            let c = db::connect(url).await?;
+            tasks.push(tokio::spawn(async move { c.batch_execute(sql).await }));
+        }
+        for t in tasks {
+            t.await??;
+        }
     }
     println!("建索引：{:.0} 秒", t.elapsed().as_secs_f64());
     let t = Instant::now();
-    c.batch_execute("ALTER TABLE item ADD CONSTRAINT item_branch_fk FOREIGN KEY (branch_id) REFERENCES branch(id), ADD CONSTRAINT item_record_fk FOREIGN KEY (record_id) REFERENCES record(id);
+    c.batch_execute("SET work_mem = '1GB'; ALTER TABLE item ADD CONSTRAINT item_branch_fk FOREIGN KEY (branch_id) REFERENCES branch(id), ADD CONSTRAINT item_record_fk FOREIGN KEY (record_id) REFERENCES record(id);
                      ALTER TABLE record ADD CONSTRAINT record_parent_id_fkey FOREIGN KEY (parent_id) REFERENCES record(id);
                      ALTER TABLE loan ADD CONSTRAINT loan_item_id_fkey FOREIGN KEY (item_id) REFERENCES item(id);
                      SELECT setval(pg_get_serial_sequence('item', 'id'), (SELECT max(id) FROM item)), setval(pg_get_serial_sequence('record', 'id'), (SELECT max(id) FROM record));
@@ -219,13 +223,14 @@ pub async fn search(pool: &Pool, engine: Arc<Engine>, clients: usize, secs: u64)
     drop(c);
     let pick = |n: usize| titles.iter().map(|t| text::query_units(t).into_iter().map(|u| u.concat()).filter(|w| w.chars().count() > 1).take(n).collect::<Vec<_>>().join(" ")).filter(|q| !q.is_empty()).map(|q| Params { q, ..Default::default() }).collect::<Vec<_>>();
     let common = ["history", "臺北", "車站", "music", "united states", "letters", "東京 街景", "china"].map(|q| Params { q: q.into(), ..Default::default() });
+    // 前三組刻意繞過快取，量的是真正的搜尋成本
     let sets: [(&str, Vec<Params>); 4] = [
         ("書名三詞", pick(3)),
         ("書名單詞", pick(1)),
         ("高頻詞＋類型篩選", common.iter().flat_map(|p| [1, 3, 8].map(|k| Params { kind: Some(k), ..p.clone() })).collect()),
-        ("不下關鍵字瀏覽全館", vec![Params::default()]),
+        ("瀏覽全館（含快取）", vec![Params::default()]),
     ];
-    for (name, set) in sets {
+    for (n, (name, set)) in sets.into_iter().enumerate() {
         let (set, seq, t) = (Arc::new(set), Arc::new(AtomicUsize::new(0)), Instant::now());
         let end = t + Duration::from_secs(secs);
         let hs: Vec<_> = (0..clients).map(|_| {
@@ -234,7 +239,12 @@ pub async fn search(pool: &Pool, engine: Arc<Engine>, clients: usize, secs: u64)
                 let mut v = vec![];
                 while Instant::now() < end {
                     let t = Instant::now();
-                    e.search(&set[seq.fetch_add(1, Ordering::Relaxed) % set.len()])?;
+                    let p = &set[seq.fetch_add(1, Ordering::Relaxed) % set.len()];
+                    if n < 3 {
+                        e.search_uncached(p)?;
+                    } else {
+                        e.search(p)?;
+                    }
                     v.push(t.elapsed());
                 }
                 Ok(v)

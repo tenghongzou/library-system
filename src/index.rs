@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use deadpool_postgres::Pool;
 use futures_util::TryStreamExt;
 use serde::Serialize;
-use std::{collections::HashMap, ops::Bound, path::{Path, PathBuf}, sync::{Arc, RwLock, atomic::{AtomicI64, AtomicU64, Ordering}}};
+use std::{collections::HashMap, ops::Bound, path::{Path, PathBuf}, sync::{Arc, Mutex, RwLock, atomic::{AtomicI64, AtomicU64, Ordering}}};
 use tantivy::{
     DocId, Index, IndexReader, IndexWriter, Order, ReloadPolicy, Score, SegmentOrdinal, SegmentReader, TantivyDocument, Term,
     collector::{Collector, SegmentCollector, TopDocs},
@@ -176,7 +176,12 @@ pub struct Engine {
     root: PathBuf,
     fields: Fields,
     open: RwLock<Option<Arc<Open>>>,
+    /// 近期查詢結果。瀏覽全館要掃過所有書目算分面，但結果在索引更新前都不變。
+    /// 開頭的數字是索引版次，每次更新都加一，避免把更新前算的結果存成新的。
+    cache: Mutex<(u64, HashMap<String, Arc<Found>>)>,
 }
+
+const CACHE_SIZE: usize = 2000;
 
 #[derive(Default, Clone, Debug, serde::Deserialize)]
 #[serde(default)]
@@ -201,7 +206,7 @@ pub struct Found {
 
 impl Engine {
     pub fn new(root: &Path) -> Result<Engine> {
-        let e = Engine { root: root.into(), fields: schema().1, open: RwLock::new(None) };
+        let e = Engine { root: root.into(), fields: schema().1, open: RwLock::new(None), cache: Mutex::default() };
         if current(root).is_none() {
             // 全新安裝：先開一個空索引，之後的匯入靠佇列更新即可
             let name = "initial";
@@ -226,6 +231,7 @@ impl Engine {
         let reader = index.reader_builder().reload_policy(ReloadPolicy::Manual).try_into()?;
         tracing::info!("使用索引 {name}");
         *self.open.write().unwrap() = Some(Arc::new(Open { name, reader, index }));
+        self.forget();
         Ok(true)
     }
 
@@ -279,7 +285,33 @@ impl Engine {
         if all.is_empty() { Box::new(AllQuery) } else { Box::new(BooleanQuery::new(all)) }
     }
 
-    pub fn search(&self, p: &Params) -> Result<Found> {
+    fn forget(&self) {
+        let mut c = self.cache.lock().unwrap();
+        c.0 += 1;
+        c.1.clear();
+    }
+
+    pub fn search(&self, p: &Params) -> Result<Arc<Found>> {
+        let key = format!("{p:?}");
+        let version = {
+            let c = self.cache.lock().unwrap();
+            if let Some(f) = c.1.get(&key) {
+                return Ok(f.clone());
+            }
+            c.0
+        };
+        let f = Arc::new(self.search_uncached(p)?);
+        let mut c = self.cache.lock().unwrap();
+        if c.0 == version {
+            if c.1.len() >= CACHE_SIZE {
+                c.1.clear();
+            }
+            c.1.insert(key, f.clone());
+        }
+        Ok(f)
+    }
+
+    pub fn search_uncached(&self, p: &Params) -> Result<Found> {
         let (s, q) = (self.handle().reader.searcher(), self.query(p));
         let top = TopDocs::with_limit(PAGE).and_offset((p.page.unwrap_or(1).clamp(1, MAX_PAGE) - 1) * PAGE);
         let (docs, facets) = if p.sort.as_deref() == Some("new") || p.q.trim().is_empty() {
@@ -331,7 +363,9 @@ impl Engine {
                 w.add_document(to_doc(&self.fields, r))?;
             }
             w.commit()?;
-            Ok(o.reader.reload()?)
+            o.reader.reload()?;
+            self.forget();
+            Ok(())
         })?;
         tx.execute("DELETE FROM index_queue WHERE (record_id, token) IN (SELECT * FROM unnest($1::bigint[], $2::bigint[]))", &[&ids, &tokens]).await?;
         tx.commit().await?;
@@ -449,7 +483,7 @@ mod tests {
         assert_eq!(find("978-957-08-0001-2").ids.len(), 1);
         assert_eq!(find("紅樓夢 王大明").total, 0);
         let all = find("");
-        assert_eq!((all.total, all.kinds.clone(), all.langs.clone(), all.decades), (3, vec![(1, 2), (3, 1)], vec![("chi".to_string(), 3)], vec![(1980, 3)]));
+        assert_eq!((all.total, all.kinds.clone(), all.langs.clone(), all.decades.clone()), (3, vec![(1, 2), (3, 1)], vec![("chi".to_string(), 3)], vec![(1980, 3)]));
         assert_eq!(e.search(&Params { kind: Some(3), from: Some(1980), to: Some(1984), ..Default::default() }).unwrap().total, 1);
         assert_eq!(e.search(&Params { from: Some(1985), ..Default::default() }).unwrap().total, 0);
 

@@ -164,7 +164,7 @@ struct Hit {
     available: bool,
 }
 
-async fn find(a: &Arc<App>, p: &Params) -> Result<(Found, Vec<Hit>), Fail> {
+async fn find(a: &Arc<App>, p: &Params) -> Result<(Arc<Found>, Vec<Hit>), Fail> {
     let (b, q) = (a.clone(), Params { q: p.q.chars().take(200).collect(), ..p.clone() });
     let found = {
         let _slot = a.slots.acquire().await?;
@@ -214,6 +214,9 @@ fn lang_name(l: &str) -> &str {
     match l {
         "chi" => "中文", "eng" => "英文", "jpn" => "日文", "kor" => "韓文", "fre" => "法文", "ger" => "德文", "spa" => "西班牙文",
         "rus" => "俄文", "ita" => "義大利文", "por" => "葡萄牙文", "lat" => "拉丁文", "ara" => "阿拉伯文", "dut" => "荷蘭文", "pol" => "波蘭文",
+        "hin" => "印地文", "tha" => "泰文", "urd" => "烏爾都文", "tur" => "土耳其文", "ind" => "印尼文", "per" => "波斯文", "tam" => "坦米爾文", "heb" => "希伯來文",
+        "ben" => "孟加拉文", "vie" => "越南文", "swe" => "瑞典文", "dan" => "丹麥文", "nor" => "挪威文", "fin" => "芬蘭文", "cze" => "捷克文", "hun" => "匈牙利文",
+        "gre" => "希臘文", "ukr" => "烏克蘭文", "rum" => "羅馬尼亞文", "san" => "梵文", "tib" => "藏文", "may" => "馬來文", "bul" => "保加利亞文",
         "zxx" => "無語言內容", "und" => "未定", "mul" => "多種語言", _ => l,
     }
 }
