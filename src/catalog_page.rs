@@ -1,7 +1,7 @@
 //! 編目館員用的頁面。
 use crate::{
-    auth::{AUDIT, Me}, catalog::{self, Edit, Item, STATUS}, circ::CircError, index::Params, marc::{Draft, KINDS, Marc, kind_name, normalize_id},
-    staff::{Branches, User, branches, notice, page}, web::{App, Fail, S, comma, encode, find, lang_name},
+    auth::{AUDIT, Me}, authority, catalog::{self, Edit, Item, STATUS}, circ::CircError, index::Params, marc::{Draft, KINDS, Marc, heading_name, kind_name, normalize_id},
+    text::heading_key, staff::{Branches, User, branches, notice, page}, web::{App, Fail, S, comma, encode, find, lang_name},
 };
 use axum::{Extension, Form, extract::{Path, Query, State}, http::StatusCode, response::{IntoResponse, Redirect, Response}};
 use maud::{Markup, html};
@@ -14,7 +14,7 @@ type Raw = Form<Vec<(String, String)>>;
 type Msg<'a> = Option<Result<&'a str, &'a str>>;
 
 /// 內容錯誤時留在原頁並保留輸入；系統錯誤才換成錯誤頁
-fn user_error(e: CircError) -> Result<String, Fail> {
+pub fn user_error(e: CircError) -> Result<String, Fail> {
     match e {
         CircError::Denied(m) | CircError::NotFound(m) => Ok(m.into()),
         CircError::Invalid(m) => Ok(m),
@@ -201,6 +201,8 @@ async fn record_page(a: &App, me: &Me, id: i64, v: &View, msg: Msg<'_>, form: Op
     let items = c.query(
         "SELECT i.id, i.barcode, b.name, i.kind, i.status, i.call_no, l.item_id IS NOT NULL FROM item i JOIN branch b ON b.id = i.branch_id LEFT JOIN loan l ON l.item_id = i.id
          WHERE i.record_id = $1 AND i.id > $2 ORDER BY i.id LIMIT 51", &[&id, &v.item]).await?;
+    let heads = r.marc.headings();
+    let map = authority::resolve(&**c, heads.iter().map(|h| (h.kind, heading_key(&h.text))).collect()).await?;
     drop(c);
     let branches = branches(a).await?;
     let blank = ItemForm { i: Item { kind: r.kind, branch: branches.iter().find(|b| b.1 == me.branch).map_or(1, |b| b.0), ..Default::default() }, barcodes: String::new() };
@@ -242,6 +244,16 @@ async fn record_page(a: &App, me: &Me, id: i64, v: &View, msg: Msg<'_>, form: Op
                 ul { @for x in &versions { li { a href=(format!("?version={}", x.get::<_, i64>(0))) { (x.get::<_, chrono::NaiveDateTime>(1).format("%Y-%m-%d %H:%M:%S")) " 以前" } "，由" (x.get::<_, Option<String>>(2).unwrap_or("主機指令".into())) "修改" } } }
             } }
         }
+        @if !r.deleted && !heads.is_empty() { details {
+            summary { "作者與主題的權威" }
+            table { tbody { @for h in &heads { tr {
+                td { (h.text) } td { (heading_name(h.kind)) }
+                td { @match authority::of(&map, h) {
+                    Some(a) => { a href=(format!("/authority/{}", a.id)) { (a.preferred) } }
+                    None => { a href=(format!("/authority/new?kind={}&name={}", h.kind, encode(&h.text))) { "建立權威" } }
+                } }
+            } } } }
+        } }
         h2 #items { "館藏" }
         @if items.is_empty() { p { "還沒有逐件登錄的館藏。" } } @else {
             div.scroll { table {

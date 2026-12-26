@@ -66,6 +66,30 @@ pub fn fold(s: &str) -> String {
     s.chars().map(fold_char).collect()
 }
 
+/// 人名、團體、主題等標目的比對用寫法：不分繁簡、大小寫、變音符號與標點。
+/// 只用來判斷是否為同一種寫法，不能拿來顯示。
+pub fn heading_key(s: &str) -> String {
+    let mut o = String::new();
+    let mut gap = false;
+    for c in fold(&strip_marks(s)).chars() {
+        if !c.is_alphanumeric() {
+            gap = true;
+            continue;
+        }
+        // 中文字之間有沒有空白不影響
+        if gap && !is_cjk(c) && o.chars().next_back().is_some_and(|p| !is_cjk(p)) {
+            o.push(' ');
+        }
+        gap = false;
+        o.push(c);
+    }
+    // 資料庫索引鍵有長度上限；正常的標目不會這麼長
+    if let Some((i, _)) = o.char_indices().nth(400) {
+        o.truncate(i);
+    }
+    o
+}
+
 /// 查詢用斷詞。只取最粗的詞，子詞已在索引端展開；相連的單字合成一組。
 /// 詞典沒收的詞會被拆成單字，合成一組後以詞組比對，就不會命中只是剛好含有這幾個字的書目。
 pub fn query_units(s: &str) -> Vec<Vec<String>> {
@@ -150,6 +174,16 @@ mod tests {
 
     fn words(s: &str) -> Vec<String> {
         cut(s, TokenizeMode::Default).into_iter().map(|t| t.text).collect()
+    }
+
+    #[test]
+    fn 標目的比對寫法() {
+        for (a, b) in [("魯迅, 1881-1936.", "鲁迅 1881–1936"), ("Brontë, Charlotte,", "BRONTE, CHARLOTTE"), ("臺灣 大學", "台湾大学"), ("U.S. Navy", "u s navy")] {
+            assert_eq!(heading_key(a), heading_key(b), "{a}");
+        }
+        assert_ne!(heading_key("Smith, John, 1940-"), heading_key("Smith, John, 1960-"));
+        assert_eq!(heading_key(" ,./"), "");
+        assert!(heading_key(&"長 a".repeat(1000)).chars().count() <= 400);
     }
 
     #[test]

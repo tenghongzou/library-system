@@ -40,6 +40,24 @@ pub fn kind_name(k: i16) -> &'static str {
     KINDS.get(k as usize).map_or("其他", |x| x.1)
 }
 
+/// 權威紀錄的類別。編號存進資料庫，只能新增，不能改動。
+pub const HEADINGS: [(i16, &str); 6] = [(1, "人名"), (2, "團體"), (3, "會議"), (4, "主題"), (5, "地名"), (6, "體裁")];
+
+pub fn heading_name(k: i16) -> &'static str {
+    HEADINGS.iter().find(|h| h.0 == k).map_or("", |h| h.1)
+}
+
+/// 書目中的一個標目（作者、主題等），可對應到權威紀錄
+#[derive(Debug, Clone, PartialEq)]
+pub struct Heading {
+    pub kind: i16,
+    /// 出現在主題欄位，也就是「關於」而不是「作者」
+    pub subject: bool,
+    pub text: String,
+    /// 主題的複分（例如「歷史」），不參與比對
+    pub rest: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct Field {
     pub tag: String,
@@ -220,6 +238,28 @@ impl Marc {
         }
     }
 
+    /// 所有可做權威控制的標目，原文寫法在前
+    pub fn headings(&self) -> Vec<Heading> {
+        const NAMES: &[&str] = &["100", "110", "111", "700", "710", "711"];
+        const SUBJECTS: &[&str] = &["600", "610", "611", "650", "651", "655"];
+        let one = |f: &Field| {
+            let tag = if f.tag == "880" { f.get('6')?.get(..3)? } else { &f.tag };
+            let (kind, codes) = match tag {
+                "100" | "700" | "600" => (1, "abcdq"),
+                "110" | "710" | "610" => (2, "abcdn"),
+                "111" | "711" | "611" => (3, "acden"),
+                "650" => (4, "ab"),
+                "651" => (5, "a"),
+                "655" => (6, "a"),
+                _ => return None,
+            };
+            let text = trim(&f.join(codes));
+            let rest = f.subs.iter().filter(|s| "vxyz".contains(s.0)).map(|s| trim(&s.1)).collect::<Vec<_>>().join(" — ");
+            Some(Heading { kind, subject: tag.starts_with('6'), text, rest }).filter(|h| !h.text.is_empty())
+        };
+        self.linked(NAMES).chain(self.all(NAMES)).chain(self.linked(SUBJECTS)).chain(self.all(SUBJECTS)).filter_map(one).collect()
+    }
+
     pub fn summary(&self) -> Option<Summary> {
         const TITLE: &[&str] = &["245"];
         const NAMES: &[&str] = &["100", "110", "111", "700", "710", "711"];
@@ -253,6 +293,7 @@ impl Marc {
                 subjects: self.linked(SUBJECTS).chain(self.all(SUBJECTS)).map(|f| f.join("abcdvxyz")).collect(),
                 notes: self.all(&["500", "505", "520", "545"]).map(|f| f.join("a")).chain(self.all(&["260", "264"]).map(|f| f.join("ab"))).collect(),
                 ids,
+                headings: self.headings(),
             },
         })
     }
@@ -362,6 +403,7 @@ pub struct Extra {
     pub subjects: Vec<String>,
     pub notes: Vec<String>,
     pub ids: Vec<String>,
+    pub headings: Vec<Heading>,
 }
 
 #[cfg(test)]
@@ -401,6 +443,8 @@ pub mod tests {
         assert_eq!(s.extra.titles, ["Hong lou meng"]);
         assert_eq!(s.extra.ids, ["9789570800012"]);
         assert_eq!(s.extra.subjects, ["Chinese fiction History"]);
+        let h = |kind, subject, text: &str, rest: &str| Heading { kind, subject, text: text.into(), rest: rest.into() };
+        assert_eq!(s.extra.headings, [h(1, false, "曹雪芹", ""), h(1, false, "Cao, Xueqin", ""), h(4, true, "Chinese fiction", "History")]);
     }
 
     #[test]

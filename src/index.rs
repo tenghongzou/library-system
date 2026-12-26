@@ -1,13 +1,12 @@
 //! 書目搜尋索引。資料庫是唯一真相，索引可隨時重建；館藏狀態不進索引，由資料庫即時查。
-use crate::{db, marc::{self, Marc}, text::{self, ZhTokenizer}};
+use crate::{authority, db, marc::{self, Heading, Marc}, text::{self, ZhTokenizer, heading_key}};
 use anyhow::{Context, Result, ensure};
 use deadpool_postgres::Pool;
-use futures_util::TryStreamExt;
 use serde::Serialize;
 use std::{collections::HashMap, ops::Bound, path::{Path, PathBuf}, sync::{Arc, Mutex, RwLock, atomic::{AtomicI64, AtomicU64, Ordering}}};
 use tantivy::{
     DocId, Index, IndexReader, IndexWriter, Order, ReloadPolicy, Score, SegmentOrdinal, SegmentReader, TantivyDocument, Term,
-    collector::{Collector, SegmentCollector, TopDocs},
+    collector::{Collector, DocSetCollector, SegmentCollector, TopDocs},
     columnar::Column,
     query::{AllQuery, BooleanQuery, BoostQuery, ConstScoreQuery, DisjunctionMaxQuery, Occur, PhraseQuery, Query, RangeQuery, TermQuery},
     schema::{FAST, Field, INDEXED, IndexRecordOption, STRING, Schema, TextFieldIndexing, TextOptions},
@@ -33,6 +32,8 @@ struct Fields {
     subjects: Field,
     notes: Field,
     ids: Field,
+    /// 每個標目一個詞：「類別:寫法」用來找出受權威異動影響的書目，「a編號」用來列出某筆權威的書目
+    headings: Field,
 }
 
 fn schema() -> (Schema, Fields) {
@@ -48,6 +49,7 @@ fn schema() -> (Schema, Fields) {
         subjects: b.add_text_field("subjects", zh()),
         notes: b.add_text_field("notes", zh()),
         ids: b.add_text_field("ids", STRING),
+        headings: b.add_text_field("headings", STRING),
     };
     (b.build(), f)
 }
@@ -60,7 +62,34 @@ fn unpack_lang(n: u64) -> String {
     [n >> 16, n >> 8, n].iter().map(|b| (b & 0xFF) as u8 as char).collect()
 }
 
-fn to_doc(f: &Fields, r: &Row) -> TantivyDocument {
+fn heading_term(kind: i16, key: &str) -> String {
+    format!("{kind}:{key}")
+}
+
+/// 解析過的一列書目
+struct Parsed {
+    extra: Option<marc::Extra>,
+    headings: Vec<(Heading, String)>,
+}
+
+fn parse(r: &Row) -> Parsed {
+    let mut extra = r.get::<_, Option<&[u8]>>(6).and_then(|m| Marc::parse(m).ok()?.summary()).map(|s| s.extra);
+    let headings = match &mut extra {
+        Some(x) => std::mem::take(&mut x.headings),
+        // 簡編書目只有作者一欄，當作人名
+        None => r.get::<_, Option<String>>(5).into_iter().map(|text| Heading { kind: 1, subject: false, text, rest: String::new() }).collect(),
+    };
+    Parsed { extra, headings: headings.into_iter().map(|h| { let k = heading_key(&h.text); (h, k) }).filter(|h| !h.1.is_empty()).collect() }
+}
+
+/// 一批書目轉成索引文件，並套用權威紀錄：用任何一種寫法都查得到
+async fn to_docs(c: &impl tokio_postgres::GenericClient, f: &Fields, rows: &[Row], has_authority: bool) -> Result<Vec<TantivyDocument>> {
+    let parsed: Vec<Parsed> = rows.iter().map(parse).collect();
+    let map = if has_authority { authority::resolve(c, parsed.iter().flat_map(|p| p.headings.iter().map(|(h, k)| (h.kind, k.clone()))).collect()).await? } else { Default::default() };
+    Ok(rows.iter().zip(parsed).map(|(r, p)| to_doc(f, r, p, &map)).collect())
+}
+
+fn to_doc(f: &Fields, r: &Row, p: Parsed, map: &authority::Map) -> TantivyDocument {
     let mut d = TantivyDocument::default();
     d.add_u64(f.id, r.get::<_, i64>(0) as u64);
     d.add_u64(f.kind, r.get::<_, i16>(1) as u64);
@@ -71,8 +100,15 @@ fn to_doc(f: &Fields, r: &Row) -> TantivyDocument {
         d.add_u64(f.lang, pack_lang(l));
     }
     d.add_text(f.title, r.get::<_, &str>(4));
-    let extra = r.get::<_, Option<&[u8]>>(6).and_then(|m| Marc::parse(m).ok()?.summary()).map(|s| s.extra);
-    match extra {
+    for (h, k) in p.headings {
+        d.add_text(f.headings, heading_term(h.kind, &k));
+        if let Some(a) = map.get(&(h.kind, k)) {
+            d.add_text(f.headings, format!("a{}", a.id));
+            let to = if h.subject { f.subjects } else { f.names };
+            std::iter::once(&a.preferred).chain(&a.variants).filter(|t| **t != h.text).for_each(|t| d.add_text(to, t));
+        }
+    }
+    match p.extra {
         Some(x) => {
             x.titles.iter().for_each(|t| d.add_text(f.title, t));
             x.names.iter().for_each(|t| d.add_text(f.names, t));
@@ -108,8 +144,9 @@ pub async fn rebuild(url: &str, root: &Path, workers: usize, mem_mb: usize) -> R
     snap.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ; CREATE TEMP TABLE done AS SELECT * FROM index_queue").await?;
     let snapshot: String = snap.query_one("SELECT pg_export_snapshot()", &[]).await?.get(0);
     let max: i64 = snap.query_one("SELECT coalesce(max(id), 0) FROM record", &[]).await?.get(0);
+    let has: bool = snap.query_one("SELECT EXISTS (SELECT 1 FROM authority)", &[]).await?.get(0);
 
-    let name = chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string();
+    let name = chrono::Utc::now().format("%Y%m%d-%H%M%S%3f").to_string();
     let dir = root.join(&name);
     std::fs::create_dir(&dir)?;
     let (schema, f) = schema();
@@ -117,7 +154,7 @@ pub async fn rebuild(url: &str, root: &Path, workers: usize, mem_mb: usize) -> R
     index.tokenizers().register(TOKENIZER, ZhTokenizer);
     let mut w: IndexWriter = index.writer_with_num_threads(8, mem_mb << 20)?;
 
-    const STEP: i64 = 20_000;
+    const STEP: i64 = 5_000;
     let (next, count) = (Arc::new(AtomicI64::new(1)), Arc::new(AtomicU64::new(0)));
     let shared = Arc::new(w);
     let mut tasks = vec![];
@@ -131,10 +168,9 @@ pub async fn rebuild(url: &str, root: &Path, workers: usize, mem_mb: usize) -> R
                 if from > max {
                     return anyhow::Ok(());
                 }
-                let rows = c.query_raw(&s, [from, from + STEP]).await?;
-                let mut rows = std::pin::pin!(rows);
-                while let Some(r) = rows.try_next().await? {
-                    w.add_document(to_doc(&f, &r))?;
+                let rows = c.query(&s, &[&from, &(from + STEP)]).await?;
+                for d in to_docs(&c, &f, &rows, has).await? {
+                    w.add_document(d)?;
                     let n = count.fetch_add(1, Ordering::Relaxed) + 1;
                     if n % 1_000_000 == 0 {
                         tracing::info!("已送入 {n} 筆");
@@ -189,6 +225,8 @@ pub struct Params {
     pub q: String,
     pub kind: Option<i16>,
     pub lang: Option<String>,
+    /// 只列出屬於這筆權威的書目
+    pub auth: Option<i64>,
     pub from: Option<i16>,
     pub to: Option<i16>,
     pub sort: Option<String>,
@@ -278,6 +316,9 @@ impl Engine {
         if let Some(l) = p.lang.as_deref().filter(|l| !l.is_empty()) {
             filter(term(Term::from_field_u64(f.lang, pack_lang(l)), IndexRecordOption::Basic));
         }
+        if let Some(a) = p.auth {
+            filter(term(Term::from_field_text(f.headings, &format!("a{a}")), IndexRecordOption::Basic));
+        }
         if p.from.is_some() || p.to.is_some() {
             let b = |y: Option<i16>| y.map_or(Bound::Unbounded, |y| Bound::Included(Term::from_field_u64(f.year, y.max(0) as u64)));
             filter(Box::new(RangeQuery::new(b(p.from), b(p.to))));
@@ -334,6 +375,35 @@ impl Engine {
         Ok(Found { total: facets.total, ids, kinds, langs, decades })
     }
 
+    /// 權威異動後，找出用到那些寫法的書目，排入重新索引。
+    /// 索引裡還沒有的書目不必管：它們之後建索引時就會讀到新的權威。
+    async fn spread(&self, tx: &deadpool_postgres::Transaction<'_>) -> Result<()> {
+        let q = tx.query("SELECT kind, key, token FROM authority_queue ORDER BY token LIMIT 200", &[]).await?;
+        if q.is_empty() {
+            return Ok(());
+        }
+        let keys: Vec<(i16, String)> = q.iter().map(|r| (r.get(0), r.get(1))).collect();
+        let ids = tokio::task::block_in_place(|| -> Result<Vec<i64>> {
+            let s = self.handle().reader.searcher();
+            let any = keys.iter().map(|(k, x)| {
+                let t = Term::from_field_text(self.fields.headings, &heading_term(*k, x));
+                (Occur::Should, Box::new(TermQuery::new(t, IndexRecordOption::Basic)) as Box<dyn Query>)
+            }).collect();
+            let mut docs: Vec<_> = s.search(&BooleanQuery::new(any), &DocSetCollector)?.into_iter().collect();
+            docs.sort_unstable();
+            let mut ids = Vec::with_capacity(docs.len());
+            for seg in docs.chunk_by(|a, b| a.segment_ord == b.segment_ord) {
+                let col = s.segment_reader(seg[0].segment_ord).fast_fields().u64("id")?;
+                ids.extend(seg.iter().filter_map(|d| col.first(d.doc_id)).map(|i| i as i64));
+            }
+            Ok(ids)
+        })?;
+        tx.execute("INSERT INTO index_queue (record_id) SELECT i FROM unnest($1::bigint[]) i ORDER BY i ON CONFLICT (record_id) DO UPDATE SET token = excluded.token", &[&ids]).await?;
+        let tokens: Vec<i64> = q.iter().map(|r| r.get(2)).collect();
+        tx.execute("DELETE FROM authority_queue WHERE token = ANY($1)", &[&tokens]).await?;
+        Ok(())
+    }
+
     /// 處理一批待更新的書目，回傳筆數。索引先提交、佇列後刪除，中途當機頂多重做，不會漏。
     pub async fn sync_once(&self, pool: &Pool, writer: &mut Option<(String, IndexWriter)>) -> Result<usize> {
         let mut c = pool.get().await?;
@@ -342,13 +412,17 @@ impl Engine {
             return Ok(0); // 正在重建
         }
         self.reopen()?;
+        self.spread(&tx).await?;
         let q = tx.query("SELECT record_id, token FROM index_queue ORDER BY token LIMIT 5000", &[]).await?;
         if q.is_empty() {
+            tx.commit().await?; // 權威佇列可能已處理，只是沒有書目受影響
             return Ok(0);
         }
         let ids: Vec<i64> = q.iter().map(|r| r.get(0)).collect();
         let tokens: Vec<i64> = q.iter().map(|r| r.get(1)).collect();
         let rows = tx.query(&format!("SELECT {COLUMNS} FROM record WHERE id = ANY($1)"), &[&ids]).await?;
+        let live: Vec<Row> = rows.into_iter().filter(|r| !r.get::<_, bool>(7)).collect();
+        let docs = to_docs(&*tx, &self.fields, &live, true).await?;
         let o = self.handle();
         if writer.as_ref().is_none_or(|w| w.0 != o.name) {
             *writer = None; // 先釋放舊索引的鎖
@@ -359,8 +433,8 @@ impl Engine {
             for id in &ids {
                 w.delete_term(Term::from_field_u64(self.fields.id, *id as u64));
             }
-            for r in rows.iter().filter(|r| !r.get::<_, bool>(7)) {
-                w.add_document(to_doc(&self.fields, r))?;
+            for d in docs {
+                w.add_document(d)?;
             }
             w.commit()?;
             o.reader.reload()?;
@@ -486,6 +560,46 @@ mod tests {
         assert_eq!((all.total, all.kinds.clone(), all.langs.clone(), all.decades.clone()), (3, vec![(1, 2), (3, 1)], vec![("chi".to_string(), 3)], vec![(1980, 3)]));
         assert_eq!(e.search(&Params { kind: Some(3), from: Some(1980), to: Some(1984), ..Default::default() }).unwrap().total, 1);
         assert_eq!(e.search(&Params { from: Some(1985), ..Default::default() }).unwrap().total, 0);
+
+        // 權威控制：歸在一起之後，用任何寫法都查得到；改名、合併、刪除後要跟著變
+        let by = crate::auth::By::default();
+        let mk = |id, preferred: &str, variants: &[&str], stamp: &str| authority::Authority { id, kind: 1, preferred: preferred.into(), variants: variants.iter().map(|v| v.to_string()).collect(), stamp: stamp.into(), ..Default::default() };
+        let with = |a: i64| e.search(&Params { auth: Some(a), ..Default::default() }).unwrap().total;
+        let (c, a) = (pool.get().await.unwrap(), authority::save(&pool, &by, &mk(0, "俞平伯, 1900-1990", &["俞铭衡", "俞平伯", "俞 平 伯"], ""), false).await.unwrap());
+        assert_eq!(find("俞銘衡").total, 0);
+        assert_eq!(e.sync_once(&pool, &mut w).await.unwrap(), 1, "只重建受影響的書目");
+        assert_eq!((find("俞銘衡").total, find("俞平伯").total, with(a), find("王大明").total), (1, 1, 1, 1));
+        let b = authority::save(&pool, &by, &mk(0, "王大明", &["Wang, Daming"], ""), false).await.unwrap();
+        e.sync_once(&pool, &mut w).await.unwrap();
+        // 寫法衝突：沒勾合併就拒絕，且不留下任何變動
+        let now = authority::load(&**c, a).await.unwrap();
+        assert_eq!(now.variants, ["俞平伯", "俞铭衡"]);
+        let both = mk(a, "俞平伯", &["俞銘衡", "wang daming"], &now.stamp);
+        assert!(matches!(authority::save(&pool, &by, &both, false).await, Err(crate::circ::CircError::Invalid(m)) if m.contains("王大明")));
+        assert_eq!(authority::save(&pool, &by, &both, true).await.unwrap(), a);
+        assert!(authority::save(&pool, &by, &both, true).await.is_err(), "用舊內容儲存要擋下");
+        assert!(authority::load(&**c, b).await.is_err());
+        let now = authority::load(&**c, a).await.unwrap();
+        assert_eq!((now.preferred.as_str(), now.variants.contains(&"俞平伯, 1900-1990".to_string())), ("俞平伯", true), "改名後舊名仍要留著");
+        assert_eq!(e.sync_once(&pool, &mut w).await.unwrap(), 2);
+        assert_eq!((with(a), with(b), find("Wang Daming 臺灣").total), (2, 0, 1));
+        // 新匯入的書目自動套用；整個重建的結果要與逐筆更新相同
+        std::fs::write(tmp.join("b.mrc"), rec("4", "雜拌兒", "俞銘衡,", "am a")).unwrap();
+        crate::import::run(&url, "t", vec![tmp.join("b.mrc")], 1).await.unwrap();
+        e.sync_once(&pool, &mut w).await.unwrap();
+        assert_eq!((with(a), find("俞平伯 雜拌兒").total), (3, 1));
+        w = None;
+        assert_eq!(rebuild(&url, &tmp.join("index"), 2, 200).await.unwrap(), 4);
+        assert_eq!(e.sync_once(&pool, &mut w).await.unwrap(), 0);
+        assert_eq!((with(a), find("俞平伯 雜拌兒").total, find("俞銘衡 紅樓夢").total), (3, 1, 1));
+        authority::delete(&pool, &by, a).await.unwrap();
+        e.sync_once(&pool, &mut w).await.unwrap();
+        assert_eq!((with(a), find("俞平伯").total, find("王大明").total), (0, 1, 1), "刪除後恢復原本的寫法");
+        authority::save(&pool, &by, &mk(0, "沒有書目的人", &[], ""), false).await.unwrap();
+        e.sync_once(&pool, &mut w).await.unwrap();
+        assert_eq!(c.query_one("SELECT count(*) FROM authority_queue", &[]).await.unwrap().get::<_, i64>(0), 0, "沒有命中書目也要清掉佇列");
+        c.batch_execute("UPDATE record SET deleted = true WHERE control_no = '4'; INSERT INTO index_queue SELECT id FROM record WHERE control_no = '4'").await.unwrap();
+        e.sync_once(&pool, &mut w).await.unwrap();
 
         // 改書名後舊書名就查不到
         std::fs::write(&file, rec("1", "石頭記", "俞平伯", "am a")).unwrap();

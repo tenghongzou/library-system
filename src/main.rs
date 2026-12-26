@@ -1,4 +1,6 @@
 mod auth;
+mod authority;
+mod authority_page;
 mod bench;
 mod catalog;
 mod catalog_page;

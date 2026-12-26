@@ -1,5 +1,5 @@
 //! 公開查詢網站（OPAC）、流通櫃檯與 JSON API。
-use crate::{auth, catalog_page as cat, circ::{self, CircError}, db, index::{Engine, Found, MAX_PAGE, PAGE, Params}, marc::{Marc, kind_name}, staff::{self, Guard, User}};
+use crate::{auth, authority, authority_page as authp, catalog_page as cat, circ::{self, CircError}, db, index::{Engine, Found, MAX_PAGE, PAGE, Params}, marc::{Heading, Marc, kind_name}, staff::{self, Guard, User}, text::heading_key};
 use anyhow::Result;
 use axum::{
     Extension, Json, Router,
@@ -113,7 +113,11 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/catalog/{id}/delete", post(cat::delete))
         .route("/catalog/{id}/restore", post(cat::restore))
         .route("/catalog/{id}/items", post(cat::add_items))
-        .route("/items/{id}", get(cat::item).post(cat::save_item)), Some(auth::CATALOG), false);
+        .route("/items/{id}", get(cat::item).post(cat::save_item))
+        .route("/authority", get(authp::list))
+        .route("/authority/new", get(authp::new_form).post(authp::create))
+        .route("/authority/{id}", get(authp::edit_form).post(authp::edit))
+        .route("/authority/{id}/delete", post(authp::delete)), Some(auth::CATALOG), false);
     let audit = need(Router::new().route("/audit", get(staff::audit)), Some(auth::AUDIT), false);
     let own = need(Router::new().route("/account", get(staff::account).post(staff::change)).route("/logout", post(staff::logout)), None, false);
     Router::new()
@@ -192,6 +196,12 @@ pub struct Hit {
     available: bool,
 }
 
+pub async fn count(a: &Arc<App>, p: &Params) -> Result<u64, Fail> {
+    let (b, p) = (a.clone(), p.clone());
+    let _slot = a.slots.acquire().await?;
+    Ok(tokio::task::spawn_blocking(move || b.engine.search(&p)).await??.total)
+}
+
 pub async fn find(a: &Arc<App>, p: &Params) -> Result<(Arc<Found>, Vec<Hit>), Fail> {
     let (b, q) = (a.clone(), Params { q: p.q.chars().take(200).collect(), ..p.clone() });
     let found = {
@@ -202,12 +212,24 @@ pub async fn find(a: &Arc<App>, p: &Params) -> Result<(Arc<Found>, Vec<Hit>), Fa
     let s = c.prepare_cached(
         "SELECT r.id, r.kind, r.title, r.creator, r.year, r.class_no, r.unit_count,
                 (SELECT count(*) FROM (SELECT 1 FROM item i WHERE i.record_id = r.id AND i.status <> 4 LIMIT 100) x),
-                EXISTS (SELECT 1 FROM item i WHERE i.record_id = r.id AND i.status = 0 AND NOT EXISTS (SELECT 1 FROM loan l WHERE l.item_id = i.id))
+                EXISTS (SELECT 1 FROM item i WHERE i.record_id = r.id AND i.status = 0 AND NOT EXISTS (SELECT 1 FROM loan l WHERE l.item_id = i.id)), r.marc
          FROM unnest($1::bigint[]) WITH ORDINALITY o(id, n) JOIN record r ON r.id = o.id WHERE NOT r.deleted ORDER BY o.n").await?;
-    let hits = c.query(&s, &[&found.ids]).await?.iter().map(|r| Hit {
-        id: r.get(0), kind: kind_name(r.get(1)), title: r.get(2), creator: r.get(3), year: r.get(4), class_no: r.get(5), unit_count: r.get(6), items: r.get(7), available: r.get(8),
+    let rows = c.query(&s, &[&found.ids]).await?;
+    // 作者一律顯示權威紀錄的首選名稱
+    let heads: Vec<_> = rows.iter().map(|r| headings(r.get(9), r.get(3)).into_iter().find(|h| !h.subject)).collect();
+    let map = authority::resolve(&**c, heads.iter().flatten().map(|h| (h.kind, heading_key(&h.text))).collect()).await?;
+    let hits = rows.iter().zip(heads).map(|(r, h)| Hit {
+        id: r.get(0), kind: kind_name(r.get(1)), title: r.get(2), creator: h.and_then(|h| Some(authority::of(&map, &h)?.preferred.clone())).or(r.get(3)), year: r.get(4), class_no: r.get(5), unit_count: r.get(6), items: r.get(7), available: r.get(8),
     }).collect();
     Ok((found, hits))
+}
+
+/// 書目的作者與主題。沒有 MARC 的簡編書目只有作者
+fn headings(marc: Option<&[u8]>, creator: Option<String>) -> Vec<Heading> {
+    match marc.and_then(|m| Marc::parse(m).ok()) {
+        Some(m) => m.headings(),
+        None => creator.into_iter().map(|text| Heading { kind: 1, subject: false, text, rest: String::new() }).collect(),
+    }
 }
 
 /// 表單送出的空欄位（from=&to=）視為沒填
@@ -218,6 +240,7 @@ fn params(raw: Vec<(String, String)>) -> Params {
             "q" => p.q = v,
             "kind" => p.kind = v.parse().ok().filter(|k| (0..16).contains(k)),
             "lang" => p.lang = Some(v),
+            "auth" => p.auth = v.parse().ok(),
             "from" => p.from = v.parse().ok(),
             "to" => p.to = v.parse().ok(),
             "sort" => p.sort = Some(v),
@@ -259,6 +282,7 @@ fn link(p: &Params) -> String {
     add("q", Some(p.q.clone()));
     add("kind", p.kind.map(|x| x.to_string()));
     add("lang", p.lang.clone());
+    add("auth", p.auth.map(|x| x.to_string()));
     add("from", p.from.map(|x| x.to_string()));
     add("to", p.to.map(|x| x.to_string()));
     add("sort", p.sort.clone());
@@ -298,6 +322,7 @@ fn search_box(p: &Params) -> Markup {
             }
             @if let Some(k) = p.kind { input type="hidden" name="kind" value=(k); }
             @if let Some(l) = &p.lang { input type="hidden" name="lang" value=(l); }
+            @if let Some(a) = p.auth { input type="hidden" name="auth" value=(a); }
             @if let Some(s) = &p.sort { input type="hidden" name="sort" value=(s); }
         }
     }
@@ -329,15 +354,21 @@ async fn home(State(a): S, Query(raw): Query<Vec<(String, String)>>) -> Result<M
     let first = |q: Params| link(&Params { page: None, ..q });
     let n = p.page.unwrap_or(1).clamp(1, MAX_PAGE);
     let pages = (f.total as usize).div_ceil(PAGE).min(MAX_PAGE);
-    let title = if p.q.is_empty() { "瀏覽館藏".to_string() } else { p.q.clone() };
+    // 權威剛被刪除時當作一般的空結果
+    let auth = match p.auth {
+        Some(id) => authority::load(&**a.pool.get().await?, id).await.ok(),
+        None => None,
+    };
+    let title = if let (Some(x), true) = (&auth, p.q.is_empty()) { x.preferred.clone() } else if p.q.is_empty() { "瀏覽館藏".to_string() } else { p.q.clone() };
     Ok(page(&title, html! {
         (search_box(&p))
         div.cols {
             aside {
-                @if p.kind.is_some() || p.lang.is_some() || p.from.is_some() || p.to.is_some() {
+                @if p.kind.is_some() || p.auth.is_some() || p.lang.is_some() || p.from.is_some() || p.to.is_some() {
                     h2 { "目前篩選" }
                     ul.on {
                         @if let Some(k) = p.kind { li { a href=(first(Params { kind: None, ..p.clone() })) { "取消「" (kind_name(k)) "」" } } }
+                        @if p.auth.is_some() { li { a href=(first(Params { auth: None, ..p.clone() })) { "取消「" (auth.as_ref().map_or("名稱", |x| &x.preferred)) "」" } } }
                         @if let Some(l) = &p.lang { li { a href=(first(Params { lang: None, ..p.clone() })) { "取消「" (lang_name(l)) "」" } } }
                         @if p.from.is_some() || p.to.is_some() { li { a href=(first(Params { from: None, to: None, ..p.clone() })) { "取消年代" } } }
                     }
@@ -347,6 +378,7 @@ async fn home(State(a): S, Query(raw): Query<Vec<(String, String)>>) -> Result<M
                 @if p.from.is_none() && p.to.is_none() && f.decades.len() > 1 { h2 { "年代" } ul { @for (d, c) in &f.decades { li { a href=(first(Params { from: Some(*d), to: Some(d + 9), ..p.clone() })) { (d) "–" (d + 9) } span { (comma(*c as i64)) } } } } }
             }
             section.results {
+                @if let Some(x) = &auth { p { "與「" (x.preferred) "」相關的館藏" @if !x.variants.is_empty() { "。又作：" (x.variants.iter().take(10).map(String::as_str).collect::<Vec<_>>().join("、")) } } }
                 div.bar {
                     h1 { "共 " (comma(f.total as i64)) " 筆書目" }
                     @if !p.q.is_empty() {
@@ -403,6 +435,23 @@ async fn record(State(a): S, Path(id): Path<i64>, Query(after): Query<After>, h:
     let s = c.prepare_cached("SELECT id, title, kind FROM record WHERE parent_id = $1 AND id > $2 AND NOT deleted ORDER BY id LIMIT 51").await?;
     let kids = c.query(&s, &[&id, &after.child]).await?;
     let title: String = r.get(1);
+    let heads = headings(r.get(7), r.get(2));
+    let map = authority::resolve(&**c, heads.iter().map(|h| (h.kind, heading_key(&h.text))).collect()).await?;
+    // 有權威的顯示首選名稱並列出全部相關館藏，沒有的用文字搜尋；同一對象的多種寫法只列一次
+    let names = |subject: bool| {
+        let mut v: Vec<(String, String, String)> = vec![];
+        for h in heads.iter().filter(|h| h.subject == subject) {
+            let x = match authority::of(&map, h) {
+                Some(a) => (a.preferred.clone(), format!("/?auth={}", a.id), h.rest.clone()),
+                None => (h.text.clone(), format!("/?q={}", encode(&h.text)), h.rest.clone()),
+            };
+            if !v.contains(&x) {
+                v.push(x);
+            }
+        }
+        v
+    };
+    let (who, about) = (names(false), names(true));
     let (class, m): (Option<String>, _) = (r.get(5), r.get::<_, Option<&[u8]>>(7).and_then(|m| Marc::parse(m).ok()));
     Ok(page(&title, html! {
         @if let Some(p) = r.get::<_, Option<i64>>(8) { p { "收錄於 " a href=(format!("/record/{p}")) { (r.get::<_, String>(9)) } } }
@@ -410,10 +459,11 @@ async fn record(State(a): S, Path(id): Path<i64>, Query(after): Query<After>, h:
         @if editor { p { a href=(format!("/catalog/{id}")) { "編輯這筆書目" } } }
         dl {
             dt { "類型" } dd { (kind_name(r.get(0))) }
-            @if let Some(x) = r.get::<_, Option<String>>(2) { dt { "作者" } dd { (x) } }
+            @if !who.is_empty() { dt { "作者" } dd { @for (i, (t, to, _)) in who.iter().enumerate() { @if i > 0 { "；" } a href=(to) { (t) } } } }
             @if let Some(x) = r.get::<_, Option<i16>>(3) { dt { "年份" } dd { (x) } }
             @if let Some(x) = r.get::<_, Option<&str>>(4) { dt { "語言" } dd { (lang_name(x)) } }
             @if let Some(x) = &class { dt { "分類號" } dd { (x) } }
+            @if !about.is_empty() { dt { "主題" } dd { @for (t, to, rest) in &about { div { a href=(to) { (t) } @if !rest.is_empty() { " — " (rest) } } } } }
             @if r.get::<_, i64>(6) > 0 { dt { "整批館藏" } dd { (comma(r.get(6))) " 件（未逐件登錄）" } }
         }
         @if !items.is_empty() { section {

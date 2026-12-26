@@ -104,7 +104,7 @@ pub fn page(me: &Me, title: &str, body: Markup) -> Markup {
     layout(title, html! {
         @if !me.must_change {
             @if me.has(CIRC) { a href="/desk" { "流通櫃檯" } }
-            @if me.has(CATALOG) { a href="/catalog" { "編目" } }
+            @if me.has(CATALOG) { a href="/catalog" { "編目" } a href="/authority" { "權威" } }
             @if me.has(ADMIN) { a href="/staff" { "館員帳號" } }
             @if me.has(AUDIT) { a href="/audit" { "稽核紀錄" } }
         }
@@ -345,7 +345,7 @@ pub async fn audit(State(a): S, Extension(me): User, Query(f): Query<Filter>) ->
         form.filter action="/audit" {
             div { label for="staff" { "館員帳號" } input #staff name="staff" value=(f.staff) autocapitalize="none"; }
             div { label for="action" { "動作" } select #action name="action" { option value="" { "全部" } @for (k, n) in ACTIONS { option value=(k) selected[f.action == k] { (n) } } } }
-            div { label for="target" { "對象（條碼、書目編號、借書證號或帳號）" } input #target name="target" value=(f.target); }
+            div { label for="target" { "對象（條碼、書目編號、a 加權威編號、借書證號或帳號）" } input #target name="target" value=(f.target); }
             button { "查詢" }
         }
         @if rows.is_empty() { p { "沒有符合的紀錄。" } } @else {
@@ -405,6 +405,7 @@ mod tests {
             ("GET", "/audit", AUDIT, ""),
             ("GET", "/catalog", CATALOG, ""), ("GET", "/catalog/new", CATALOG, ""), ("POST", "/catalog/new", CATALOG, "title="), ("GET", "/catalog/1", CATALOG, ""), ("POST", "/catalog/1", CATALOG, "text=x"),
             ("POST", "/catalog/999/delete", CATALOG, ""), ("POST", "/catalog/999/restore", CATALOG, ""), ("POST", "/catalog/1/items", CATALOG, "barcodes="), ("GET", "/items/1", CATALOG, ""), ("POST", "/items/1", CATALOG, "barcode="),
+            ("GET", "/authority", CATALOG, ""), ("GET", "/authority/new", CATALOG, ""), ("POST", "/authority/new", CATALOG, "kind=1"), ("GET", "/authority/999", CATALOG, ""), ("POST", "/authority/999", CATALOG, "kind=1"), ("POST", "/authority/999/delete", CATALOG, ""),
         ];
         for (m, path, _, body) in routes {
             let api = path.starts_with("/api");
