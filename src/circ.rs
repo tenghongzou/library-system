@@ -56,8 +56,8 @@ pub struct Patron {
     pub loans: Vec<Loan>,
 }
 
-/// 到期時間一律是台灣時間當天的最後一秒
-const DUE: &str = "((now() AT TIME ZONE 'Asia/Taipei')::date + $1::int + 1)::timestamp AT TIME ZONE 'Asia/Taipei' - interval '1 second'";
+/// 到期時間一律是台灣時間當天的最後一秒；遇到館藏所屬館休館就順延
+const DUE: &str = "(next_open((SELECT branch_id FROM item WHERE id = $2), (now() AT TIME ZONE 'Asia/Taipei')::date + $1::int) + 1)::timestamp AT TIME ZONE 'Asia/Taipei' - interval '1 second'";
 
 pub async fn checkout(pool: &Pool, by: &By, card: &str, barcode: &str) -> Res<Loan> {
     let mut c = pool.get().await?;
@@ -110,7 +110,7 @@ pub async fn checkin(pool: &Pool, by: &By, barcode: &str) -> Res<Returned> {
     let mut c = pool.get().await?;
     let tx = c.transaction().await?;
     let s = tx.prepare_cached(
-        "SELECT i.id, r.title, b.name, i.record_id, i.kind, i.status, EXISTS (SELECT 1 FROM hold h WHERE h.record_id = i.record_id)
+        "SELECT i.id, r.title, b.name, i.record_id, i.kind, i.status, EXISTS (SELECT 1 FROM hold h WHERE h.record_id = i.record_id), i.branch_id
          FROM item i JOIN record r ON r.id = i.record_id JOIN branch b ON b.id = i.branch_id WHERE i.barcode = $1 FOR NO KEY UPDATE OF i").await?;
     let i = tx.query_opt(&s, &[&barcode]).await?.ok_or(NotFound("查無此條碼"))?;
     let item: i64 = i.get(0);
@@ -118,9 +118,9 @@ pub async fn checkin(pool: &Pool, by: &By, barcode: &str) -> Res<Returned> {
         "WITH d AS (DELETE FROM loan WHERE item_id = $1 RETURNING *),
               h AS (INSERT INTO loan_history (item_id, patron_id, loaned_at, due_at, returned_at, renewed)
                     SELECT item_id, patron_id, loaned_at, due_at, now(), renewed FROM d)
-         SELECT d.patron_id, d.due_at < now(), coalesce(least(u.fine_cap, u.fine_per_day * ((now() AT TIME ZONE 'Asia/Taipei')::date - (d.due_at AT TIME ZONE 'Asia/Taipei')::date)), 0)
+         SELECT d.patron_id, d.due_at < now(), coalesce(least(u.fine_cap, u.fine_per_day * greatest(open_days($3, (d.due_at AT TIME ZONE 'Asia/Taipei')::date, (now() AT TIME ZONE 'Asia/Taipei')::date), 0)), 0)
          FROM d JOIN patron p ON p.id = d.patron_id LEFT JOIN loan_rule u ON u.type_id = p.type_id AND u.kind = $2").await?;
-    let l = tx.query_opt(&s, &[&item, &i.get::<_, i16>(4)]).await?;
+    let l = tx.query_opt(&s, &[&item, &i.get::<_, i16>(4), &i.get::<_, i16>(7)]).await?;
     let (overdue, fine) = l.as_ref().map_or((false, 0), |l| (l.get(1), l.get::<_, i32>(2)));
     if let Some(l) = l.as_ref().filter(|_| fine > 0) {
         charge(&tx, l.get(0), Some(item), 1, fine, "").await?;

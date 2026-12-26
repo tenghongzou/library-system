@@ -1,5 +1,5 @@
 //! 公開查詢網站（OPAC）、流通櫃檯與 JSON API。
-use crate::{acq_page as acq, auth, authority, authority_page as authp, catalog_page as cat, circ::{self, CircError}, db, eres_page as eres, hold, notice, serial, patron_page as pat, reader_page as reader, index::{Engine, Found, MAX_PAGE, PAGE, Params}, marc::{Heading, Marc, kind_name}, staff::{self, Guard, User}, text::heading_key};
+use crate::{acq_page as acq, auth, backup, calendar, authority, authority_page as authp, catalog_page as cat, circ::{self, CircError}, db, eres_page as eres, hold, notice, serial, patron_page as pat, reader_page as reader, index::{Engine, Found, MAX_PAGE, PAGE, Params}, marc::{Heading, Marc, kind_name}, staff::{self, Guard, User}, text::heading_key};
 use anyhow::{Context, Result};
 use axum::{
     Extension, Json, Router,
@@ -18,12 +18,20 @@ use tokio::sync::Semaphore;
 pub struct App {
     pub pool: Pool,
     pub engine: Engine,
+    pub backup: Option<backup::Settings>,
+    /// 出問題時通知誰：寄信設定與收件人
+    pub alert: Option<(Arc<notice::Mailer>, String)>,
     /// 查詢吃 CPU，超過核心數的同時查詢只會互相拖慢，讓它們排隊
     pub slots: Semaphore,
 }
 impl App {
+    pub async fn alert(&self, subject: &str, body: &str) {
+        if let Some((m, to)) = &self.alert && let Err(e) = m.alert(to, subject, body).await {
+            tracing::error!("無法寄出警示信：{e:#}");
+        }
+    }
     pub fn new(pool: Pool, engine: Engine) -> Self {
-        App { pool, engine, slots: Semaphore::new(std::thread::available_parallelism().map_or(4, |n| n.get())) }
+        App { pool, engine, backup: None, alert: None, slots: Semaphore::new(std::thread::available_parallelism().map_or(4, |n| n.get())) }
     }
 }
 pub type S = State<Arc<App>>;
@@ -51,9 +59,26 @@ impl IntoResponse for Fail {
     }
 }
 
-pub async fn serve(url: &str, root: &std::path::Path, listen: &str, mailer: Option<notice::Mailer>, sip: Option<String>, z3950: Option<String>) -> Result<()> {
+/// 選用服務的設定
+#[derive(Default)]
+pub struct Options {
+    pub mailer: Option<notice::Mailer>,
+    pub alert_to: Option<String>,
+    pub sip: Option<String>,
+    pub z3950: Option<String>,
+    pub backup: Option<(backup::Settings, u32)>,
+}
+
+pub async fn serve(url: &str, root: &std::path::Path, listen: &str, o: Options) -> Result<()> {
+    let (mailer, sip, z3950) = (o.mailer.map(Arc::new), o.sip, o.z3950);
     db::migrate(url).await?;
-    let app = Arc::new(App::new(db::pool(url, 32)?, Engine::new(root)?));
+    let mut app = App::new(db::pool(url, 32)?, Engine::new(root)?);
+    app.alert = mailer.clone().zip(o.alert_to);
+    app.backup = o.backup.as_ref().map(|b| b.0.clone());
+    let app = Arc::new(app);
+    if let Some((s, hour)) = o.backup {
+        tokio::spawn(backup::schedule(app.clone(), s, hour));
+    }
     // 先載入詞典，第一位使用者才不用等
     tokio::task::spawn_blocking(|| crate::text::query_units("暖機")).await?;
 
@@ -153,6 +178,8 @@ pub fn router(app: Arc<App>) -> Router {
     let admin = need(Router::new()
         .route("/staff", get(staff::list).post(staff::add))
         .route("/staff/{id}", get(staff::edit_form).post(staff::edit))
+        .route("/staff/require-totp", post(staff::require_totp))
+        .route("/staff/{id}/totp-off", post(staff::totp_reset))
         .route("/staff/{id}/reset", post(staff::reset)), Some(auth::ADMIN), false);
     let acq = need(Router::new()
         .route("/acq", get(acq::home))
@@ -185,7 +212,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/rules", get(pat::rules).post(pat::save_rules))
         .route("/terminals", get(pat::terminals).post(pat::add_terminal))
         .route("/terminals/{id}", post(pat::edit_terminal))
-        .route("/targets", get(pat::targets).post(pat::edit_targets)), Some(auth::ADMIN), false);
+        .route("/targets", get(pat::targets).post(pat::edit_targets))
+        .route("/calendar", get(calendar::view).post(calendar::edit))
+        .route("/backup", get(backup::view).post(backup::now))
+        .route("/backup/drill", post(backup::drill_now)), Some(auth::ADMIN), false);
     let my = Router::new()
         .route("/my", get(reader::home))
         .route("/my/renew", post(reader::renew))
@@ -209,7 +239,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/authority/{id}", get(authp::edit_form).post(authp::edit))
         .route("/authority/{id}/delete", post(authp::delete)), Some(auth::CATALOG), false);
     let audit = need(Router::new().route("/audit", get(staff::audit)), Some(auth::AUDIT), false);
-    let own = need(Router::new().route("/account", get(staff::account).post(staff::change)).route("/logout", post(staff::logout)), None, false);
+    let own = need(Router::new().route("/account", get(staff::account).post(staff::change)).route("/account/2fa", get(staff::totp).post(staff::totp_enable)).route("/account/2fa/off", post(staff::totp_disable)).route("/logout", post(staff::logout)), None, false);
     Router::new()
         .route("/", get(home))
         .route("/record/{id}", get(record))
@@ -217,6 +247,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/e/{id}", get(eres::open))
         .route("/e/title/{id}", get(eres::open_title))
         .route("/my/login", get(reader::login_form).post(reader::login))
+        .route("/login/code", post(staff::login_code))
         .route("/login", get(staff::login_form).post(staff::login))
         .route("/api/search", get(api_search))
         .route("/api/record/{id}/marc", get(raw_marc))
@@ -237,7 +268,7 @@ async fn security_headers(mut r: Response) -> Response {
 
 async fn health(State(a): S) -> Result<Json<serde_json::Value>, Fail> {
     let r = a.pool.get().await?.query_one("SELECT count(*) FROM (SELECT 1 FROM index_queue LIMIT 100001) q", &[]).await?;
-    Ok(Json(serde_json::json!({ "status": "ok", "indexed": a.engine.num_docs(), "queue": r.get::<_, i64>(0) })))
+    Ok(Json(serde_json::json!({ "status": "ok", "indexed": a.engine.num_docs(), "queue": r.get::<_, i64>(0), "backup": backup::health(&a).await? })))
 }
 
 fn circ_reply<T: Serialize>(r: Result<T, CircError>) -> Response {
@@ -347,12 +378,18 @@ fn params(raw: Vec<(String, String)>) -> Params {
 
 async fn api_search(State(a): S, Query(raw): Query<Vec<(String, String)>>) -> Result<Response, Fail> {
     let (f, hits) = find(&a, &params(raw)).await?;
-    Ok(Json(serde_json::json!({ "total": f.total, "kinds": f.kinds, "langs": f.langs, "decades": f.decades, "hits": hits })).into_response())
+    Ok(Json(serde_json::json!({ "total": f.total, "approximate": f.approx, "kinds": f.kinds, "langs": f.langs, "decades": f.decades, "hits": hits })).into_response())
 }
 
 pub fn comma(n: i64) -> String {
     let s = n.to_string();
     s.as_bytes().rchunks(3).rev().map(|c| std::str::from_utf8(c).unwrap()).collect::<Vec<_>>().join(",")
+}
+
+/// 估計值只留三位有效數字，免得看起來像精確數字
+pub fn round(n: u64) -> u64 {
+    let p = 10u64.pow((n.max(1).ilog10() + 1).saturating_sub(3));
+    (n + p / 2) / p * p
 }
 
 pub fn lang_name(l: &str) -> &str {
@@ -453,6 +490,7 @@ async fn home(State(a): S, Query(raw): Query<Vec<(String, String)>>) -> Result<M
         Some(id) => authority::load(&**a.pool.get().await?, id).await.ok(),
         None => None,
     };
+    let n_of = |c: u64| comma(if f.approx { round(c) } else { c } as i64);
     let title = if let (Some(x), true) = (&auth, p.q.is_empty()) { x.preferred.clone() } else if p.q.is_empty() { "瀏覽館藏".to_string() } else { p.q.clone() };
     Ok(page(&title, html! {
         (search_box(&p))
@@ -467,14 +505,14 @@ async fn home(State(a): S, Query(raw): Query<Vec<(String, String)>>) -> Result<M
                         @if p.from.is_some() || p.to.is_some() { li { a href=(first(Params { from: None, to: None, ..p.clone() })) { "取消年代" } } }
                     }
                 }
-                @if p.kind.is_none() && f.kinds.len() > 1 { h2 { "類型" } ul { @for (k, c) in &f.kinds { li { a href=(first(Params { kind: Some(*k), ..p.clone() })) { (kind_name(*k)) } span { (comma(*c as i64)) } } } } }
-                @if p.lang.is_none() && f.langs.len() > 1 { h2 { "語言" } ul { @for (l, c) in &f.langs { li { a href=(first(Params { lang: Some(l.clone()), ..p.clone() })) { (lang_name(l)) } span { (comma(*c as i64)) } } } } }
-                @if p.from.is_none() && p.to.is_none() && f.decades.len() > 1 { h2 { "年代" } ul { @for (d, c) in &f.decades { li { a href=(first(Params { from: Some(*d), to: Some(d + 9), ..p.clone() })) { (d) "–" (d + 9) } span { (comma(*c as i64)) } } } } }
+                @if p.kind.is_none() && f.kinds.len() > 1 { h2 { "類型" } ul { @for (k, c) in &f.kinds { li { a href=(first(Params { kind: Some(*k), ..p.clone() })) { (kind_name(*k)) } span { (n_of(*c)) } } } } }
+                @if p.lang.is_none() && f.langs.len() > 1 { h2 { "語言" } ul { @for (l, c) in &f.langs { li { a href=(first(Params { lang: Some(l.clone()), ..p.clone() })) { (lang_name(l)) } span { (n_of(*c)) } } } } }
+                @if p.from.is_none() && p.to.is_none() && f.decades.len() > 1 { h2 { "年代" } ul { @for (d, c) in &f.decades { li { a href=(first(Params { from: Some(*d), to: Some(d + 9), ..p.clone() })) { (d) "–" (d + 9) } span { (n_of(*c)) } } } } }
             }
             section.results {
                 @if let Some(x) = &auth { p { "與「" (x.preferred) "」相關的館藏" @if !x.variants.is_empty() { "。又作：" (x.variants.iter().take(10).map(String::as_str).collect::<Vec<_>>().join("、")) } } }
                 div.bar {
-                    h1 { "共 " (comma(f.total as i64)) " 筆書目" }
+                    h1 { @if f.approx { "約 " (comma(round(f.total) as i64)) } @else { "共 " (comma(f.total as i64)) } " 筆書目" }
                     @if !p.q.is_empty() {
                         @if p.sort.is_some() { a href=(first(Params { sort: None, ..p.clone() })) { "改依相關度排序" } }
                         @else { a href=(first(Params { sort: Some("new".into()), ..p.clone() })) { "改依年份排序" } }

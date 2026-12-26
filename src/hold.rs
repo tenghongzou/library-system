@@ -53,7 +53,7 @@ pub async fn trap(tx: &Transaction<'_>, by: &By, item: i64, record: i64, kind: i
 
 async fn ready(tx: &Transaction<'_>, id: i64) -> Res<Next> {
     let r = tx.query_one(
-        "UPDATE hold h SET status = 2, ready_until = ((now() AT TIME ZONE 'Asia/Taipei')::date + $2::int + 1)::timestamp AT TIME ZONE 'Asia/Taipei' - interval '1 second'
+        "UPDATE hold h SET status = 2, ready_until = (next_open(h.branch_id, (now() AT TIME ZONE 'Asia/Taipei')::date + $2::int) + 1)::timestamp AT TIME ZONE 'Asia/Taipei' - interval '1 second'
          FROM patron p, record r, branch b WHERE h.id = $1 AND p.id = h.patron_id AND r.id = h.record_id AND b.id = h.branch_id
          RETURNING p.id, p.name, p.card_no, h.ready_until, r.title, b.name, to_char(h.ready_until AT TIME ZONE 'Asia/Taipei', 'YYYY-MM-DD')", &[&id, &PICKUP_DAYS]).await?;
     let body = format!("您預約的「{}」可以領取了。\n\n取書地點：{}\n保留到：{}（含當天）\n\n逾期未取會自動取消，由下一位讀者遞補。", r.get::<_, String>(4), r.get::<_, String>(5), r.get::<_, String>(6));

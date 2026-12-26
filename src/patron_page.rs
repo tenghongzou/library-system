@@ -227,7 +227,7 @@ async fn rules_page(a: &App, me: &Me, msg: Msg<'_>) -> Result<Markup, Fail> {
     let input = |name: String, v: i32, label: &str| html! { input name=(name) value=(v) inputmode="numeric" required maxlength="6" aria-label=(label); };
     Ok(page(me, "借閱規則", html! {
         h1 { "借閱規則" }
-        p { "借期填 0 表示不外借。罰款以日曆天計算，不扣除休館日；改規則後，還書時依新規則計算。" }
+        p { "借期填 0 表示不外借。罰款只算開館日，休館日在「休館」頁設定；改規則後，還書時依新規則計算。" }
         (notice(msg))
         form method="post" action="/rules" {
             @for t in &types { @let id: i16 = t.get(0); section {

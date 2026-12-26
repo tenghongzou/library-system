@@ -5,10 +5,10 @@ use deadpool_postgres::Pool;
 use serde::Serialize;
 use std::{collections::HashMap, ops::Bound, path::{Path, PathBuf}, sync::{Arc, Mutex, RwLock, atomic::{AtomicI64, AtomicU64, Ordering}}};
 use tantivy::{
-    DocId, Index, IndexReader, IndexWriter, Order, ReloadPolicy, Score, SegmentOrdinal, SegmentReader, TantivyDocument, Term,
+    DocAddress, DocId, Searcher, index::SegmentId, Index, IndexReader, IndexWriter, Order, ReloadPolicy, Score, SegmentOrdinal, SegmentReader, TantivyDocument, Term,
     collector::{Collector, DocSetCollector, SegmentCollector, TopDocs},
     columnar::Column,
-    query::{AllQuery, BooleanQuery, BoostQuery, ConstScoreQuery, DisjunctionMaxQuery, Occur, PhraseQuery, Query, RangeQuery, TermQuery, TermSetQuery},
+    query::{EnableScoring, Weight, AllQuery, BooleanQuery, BoostQuery, ConstScoreQuery, DisjunctionMaxQuery, Occur, PhraseQuery, Query, RangeQuery, TermQuery, TermSetQuery},
     schema::{FAST, Field, INDEXED, IndexRecordOption, STRING, Schema, TextFieldIndexing, TextOptions},
 };
 use tokio_postgres::Row;
@@ -32,6 +32,8 @@ struct Fields {
     subjects: Field,
     notes: Field,
     ids: Field,
+    /// 以上文字欄位的合併，只用來快速找出符合的書目；排序仍看各欄位
+    all: Field,
     /// 每個標目一個詞：「類別:寫法」用來找出受權威異動影響的書目，「a編號」用來列出某筆權威的書目
     headings: Field,
 }
@@ -49,6 +51,7 @@ fn schema() -> (Schema, Fields) {
         subjects: b.add_text_field("subjects", zh()),
         notes: b.add_text_field("notes", zh()),
         ids: b.add_text_field("ids", STRING),
+        all: b.add_text_field("all", zh()),
         headings: b.add_text_field("headings", STRING),
     };
     (b.build(), f)
@@ -99,29 +102,36 @@ fn to_doc(f: &Fields, r: &Row, p: Parsed, map: &authority::Map) -> TantivyDocume
     if let Some(l) = r.get::<_, Option<&str>>(3) {
         d.add_u64(f.lang, pack_lang(l));
     }
-    d.add_text(f.title, r.get::<_, &str>(4));
+    let mut text = |to: Field, t: &str| {
+        d.add_text(to, t);
+        d.add_text(f.all, t);
+    };
+    text(f.title, r.get::<_, &str>(4));
+    let (mut marks, mut ids) = (vec![], vec![]);
     for (h, k) in p.headings {
-        d.add_text(f.headings, heading_term(h.kind, &k));
+        marks.push(heading_term(h.kind, &k));
         if let Some(a) = map.get(&(h.kind, k)) {
-            d.add_text(f.headings, format!("a{}", a.id));
+            marks.push(format!("a{}", a.id));
             let to = if h.subject { f.subjects } else { f.names };
-            std::iter::once(&a.preferred).chain(&a.variants).filter(|t| **t != h.text).for_each(|t| d.add_text(to, t));
+            std::iter::once(&a.preferred).chain(&a.variants).filter(|t| **t != h.text).for_each(|t| text(to, t));
         }
     }
     match p.extra {
         Some(x) => {
-            x.titles.iter().for_each(|t| d.add_text(f.title, t));
-            x.names.iter().for_each(|t| d.add_text(f.names, t));
-            x.subjects.iter().for_each(|t| d.add_text(f.subjects, t));
-            x.notes.iter().for_each(|t| d.add_text(f.notes, t));
-            x.ids.iter().for_each(|t| d.add_text(f.ids, t));
+            x.titles.iter().for_each(|t| text(f.title, t));
+            x.names.iter().for_each(|t| text(f.names, t));
+            x.subjects.iter().for_each(|t| text(f.subjects, t));
+            x.notes.iter().for_each(|t| text(f.notes, t));
+            ids = x.ids;
         }
         None => {
             if let Some(c) = r.get::<_, Option<&str>>(5) {
-                d.add_text(f.names, c);
+                text(f.names, c);
             }
         }
     }
+    marks.iter().for_each(|t| d.add_text(f.headings, t));
+    ids.iter().for_each(|t| d.add_text(f.ids, t));
     d
 }
 
@@ -206,6 +216,52 @@ struct Open {
     name: String,
     reader: IndexReader,
     index: Index,
+    /// 各區段的分面欄位。開啟一次約 1 毫秒，每次查詢都重開會比查詢本身還慢
+    columns: Mutex<HashMap<SegmentId, Columns>>,
+}
+
+#[derive(Clone)]
+struct Columns {
+    id: Column<u64>,
+    kind: Column<u64>,
+    year: Column<u64>,
+    lang: Column<u64>,
+}
+
+impl Columns {
+    fn allows(&self, d: DocId, p: &Params) -> bool {
+        let year = |f: &dyn Fn(i16) -> bool| self.year.first(d).is_some_and(|y| f(y as i16));
+        p.kind.is_none_or(|k| self.kind.first(d) == Some(k as u64))
+            && p.lang.as_deref().filter(|l| !l.is_empty()).is_none_or(|l| self.lang.first(d) == Some(pack_lang(l)))
+            && p.from.is_none_or(|a| year(&|y| y >= a))
+            && p.to.is_none_or(|b| year(&|y| y <= b))
+    }
+}
+
+/// 只有一個條件時不要包成布林查詢，Tantivy 對單一詞才會做高分截斷
+fn all_of(mut q: Vec<(Occur, Box<dyn Query>)>) -> Box<dyn Query> {
+    if q.len() == 1 { q.remove(0).1 } else { Box::new(BooleanQuery::new(q)) }
+}
+
+impl Open {
+    fn columns(&self, s: &Searcher) -> tantivy::Result<Vec<Columns>> {
+        let mut m = self.columns.lock().unwrap();
+        let v = s.segment_readers().iter().map(|r| {
+            if let Some(c) = m.get(&r.segment_id()) {
+                return Ok(c.clone());
+            }
+            let f = r.fast_fields();
+            let c = Columns { id: f.u64("id")?, kind: f.u64("kind")?, year: f.u64("year")?, lang: f.u64("lang")? };
+            m.insert(r.segment_id(), c.clone());
+            Ok(c)
+        }).collect::<tantivy::Result<Vec<_>>>()?;
+        // 合併後已不存在的區段要放掉，否則舊檔案一直被占用
+        if m.len() > v.len() {
+            let live: std::collections::HashSet<_> = s.segment_readers().iter().map(|r| r.segment_id()).collect();
+            m.retain(|k, _| live.contains(k));
+        }
+        Ok(v)
+    }
 }
 
 pub struct Engine {
@@ -235,7 +291,9 @@ pub struct Params {
 
 #[derive(Default, Debug, Serialize)]
 pub struct Found {
+    /// approx 為真時，total 與各項統計是抽樣估計
     pub total: u64,
+    pub approx: bool,
     pub ids: Vec<i64>,
     pub kinds: Vec<(i16, u64)>,
     pub langs: Vec<(String, u64)>,
@@ -321,13 +379,12 @@ impl Engine {
         if self.open.read().unwrap().as_ref().is_some_and(|o| o.name == name) {
             return Ok(false);
         }
-        let mut index = Index::open_in_dir(self.root.join(&name))?;
+        let index = Index::open_in_dir(self.root.join(&name))?;
         ensure!(index.schema() == schema().0, "索引格式與程式版本不符，請執行 library-system reindex");
         index.tokenizers().register(TOKENIZER, ZhTokenizer);
-        index.set_default_multithread_executor()?;
         let reader = index.reader_builder().reload_policy(ReloadPolicy::Manual).try_into()?;
         tracing::info!("使用索引 {name}");
-        *self.open.write().unwrap() = Some(Arc::new(Open { name, reader, index }));
+        *self.open.write().unwrap() = Some(Arc::new(Open { name, reader, index, columns: Mutex::default() }));
         self.forget();
         Ok(true)
     }
@@ -338,6 +395,26 @@ impl Engine {
 
     pub fn num_docs(&self) -> u64 {
         self.handle().reader.searcher().num_docs()
+    }
+
+    fn filters(&self, p: &Params) -> Vec<Box<dyn Query>> {
+        let (f, mut all) = (&self.fields, vec![]);
+        let term = |t: Term, o| Box::new(TermQuery::new(t, o)) as Box<dyn Query>;
+        let mut filter = |q: Box<dyn Query>| all.push(q);
+        if let Some(k) = p.kind {
+            filter(term(Term::from_field_u64(f.kind, k as u64), IndexRecordOption::Basic));
+        }
+        if let Some(l) = p.lang.as_deref().filter(|l| !l.is_empty()) {
+            filter(term(Term::from_field_u64(f.lang, pack_lang(l)), IndexRecordOption::Basic));
+        }
+        if let Some(a) = p.auth {
+            filter(term(Term::from_field_text(f.headings, &format!("a{a}")), IndexRecordOption::Basic));
+        }
+        if p.from.is_some() || p.to.is_some() {
+            let b = |y: Option<i16>| y.map_or(Bound::Unbounded, |y| Bound::Included(Term::from_field_u64(f.year, y.max(0) as u64)));
+            filter(Box::new(RangeQuery::new(b(p.from), b(p.to))));
+        }
+        all
     }
 
     fn query(&self, p: &Params) -> Box<dyn Query> {
@@ -368,20 +445,7 @@ impl Engine {
             }
             all.push((Occur::Must, Box::new(BooleanQuery::new(either))));
         }
-        let mut filter = |q: Box<dyn Query>| all.push((Occur::Must, Box::new(ConstScoreQuery::new(q, 0.0))));
-        if let Some(k) = p.kind {
-            filter(term(Term::from_field_u64(f.kind, k as u64), IndexRecordOption::Basic));
-        }
-        if let Some(l) = p.lang.as_deref().filter(|l| !l.is_empty()) {
-            filter(term(Term::from_field_u64(f.lang, pack_lang(l)), IndexRecordOption::Basic));
-        }
-        if let Some(a) = p.auth {
-            filter(term(Term::from_field_text(f.headings, &format!("a{a}")), IndexRecordOption::Basic));
-        }
-        if p.from.is_some() || p.to.is_some() {
-            let b = |y: Option<i16>| y.map_or(Bound::Unbounded, |y| Bound::Included(Term::from_field_u64(f.year, y.max(0) as u64)));
-            filter(Box::new(RangeQuery::new(b(p.from), b(p.to))));
-        }
+        all.extend(self.filters(p).into_iter().map(|q| (Occur::Must, Box::new(ConstScoreQuery::new(q, 0.0)) as Box<dyn Query>)));
         if all.is_empty() { Box::new(AllQuery) } else { Box::new(BooleanQuery::new(all)) }
     }
 
@@ -411,7 +475,76 @@ impl Engine {
         Ok(f)
     }
 
+    /// 每個詞都必須出現在 field。全部是單純的詞時，Tantivy 可以跳過不可能進前幾名的區塊
+    fn every_word(&self, field: Field, units: &[Vec<String>]) -> Vec<(Occur, Box<dyn Query>)> {
+        units.iter().map(|u| {
+            let mut t: Vec<Term> = u.iter().map(|w| Term::from_field_text(field, w)).collect();
+            (Occur::Must, if t.len() == 1 { Box::new(TermQuery::new(t.remove(0), IndexRecordOption::WithFreqs)) as Box<dyn Query> } else { Box::new(PhraseQuery::new(t)) })
+        }).collect()
+    }
+
     pub fn search_uncached(&self, p: &Params) -> Result<Found> {
+        let open = self.handle();
+        let (s, units) = (open.reader.searcher(), text::query_units(&p.q));
+        let id = TermQuery::new(Term::from_field_text(self.fields.ids, &marc::normalize_id(&p.q)), IndexRecordOption::Basic);
+        // 查到號碼時結果很少，走完整評分；沒有任何可用的詞也一樣
+        if !p.q.trim().is_empty() && (units.is_empty() || id.count(&s)? > 0) {
+            return self.search_exact(p);
+        }
+        let (columns, filters) = (open.columns(&s)?, self.filters(p));
+        let (page, from) = (p.page.unwrap_or(1).clamp(1, MAX_PAGE), (p.page.unwrap_or(1).clamp(1, MAX_PAGE) - 1) * PAGE);
+        let mut matching = self.every_word(self.fields.all, &units);
+        matching.extend(filters.iter().map(|f| (Occur::Must, f.box_clone())));
+        let matching: Box<dyn Query> = if matching.is_empty() { Box::new(AllQuery) } else { all_of(matching) };
+        let docs: Vec<DocAddress> = if p.sort.as_deref() == Some("new") || units.is_empty() {
+            s.search(&matching, &TopDocs::with_limit(PAGE).and_offset(from).order_by_fast_field::<u64>("year", Order::Desc))?.into_iter().map(|x| x.1).collect()
+        } else {
+            // 候選：合併欄位得分最高的，加上題名就含全部詞的；再用完整評分重排
+            let keep = if page <= 5 { 200 } else { 1200 };
+            let mut c = vec![];
+            for field in [self.fields.all, self.fields.title] {
+                // 篩選條件不放進查詢，先取多一點再用欄位值過濾：只有單純的詞才能跳過大部分區塊
+                let words = all_of(self.every_word(field, &units));
+                let wide = if filters.is_empty() { keep } else { 1000.max(keep) };
+                let mut got: Vec<DocAddress> = s.search(&words, &TopDocs::with_limit(wide).order_by_score())?.into_iter().map(|x| x.1).collect();
+                if !filters.is_empty() {
+                    let complete = got.len() < wide;
+                    got.retain(|d| p.auth.is_none() && columns[d.segment_ord as usize].allows(d.doc_id, p));
+                    if p.auth.is_some() || (!complete && got.len() < (from + PAGE).max(100)) {
+                        let mut q = self.every_word(field, &units);
+                        q.extend(filters.iter().map(|f| (Occur::Must, f.box_clone())));
+                        got = s.search(&all_of(q), &TopDocs::with_limit(keep).order_by_score())?.into_iter().map(|x| x.1).collect();
+                    }
+                }
+                c.extend(got);
+            }
+            c.sort_unstable();
+            c.dedup();
+            let full = self.query(p).weight(EnableScoring::enabled_from_searcher(&s))?;
+            let mut scored: Vec<(Score, DocAddress)> = vec![];
+            for seg in c.chunk_by(|a, b| a.segment_ord == b.segment_ord) {
+                let mut scorer = full.scorer(s.segment_reader(seg[0].segment_ord), 1.0)?;
+                for d in seg {
+                    if scorer.doc() < d.doc_id {
+                        scorer.seek(d.doc_id);
+                    }
+                    if scorer.doc() == d.doc_id {
+                        scored.push((scorer.score(), *d));
+                    }
+                }
+            }
+            scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            scored.into_iter().skip(from).take(PAGE).map(|x| x.1).collect()
+        };
+        let weight = matching.weight(EnableScoring::disabled_from_searcher(&s))?;
+        let mut facets = sample(&s, &columns, weight.as_ref(), STRIDE)?;
+        let approx = facets.total * STRIDE as u64 >= EXACT_BELOW;
+        if approx { facets.scale(STRIDE as u64) } else { facets = sample(&s, &columns, weight.as_ref(), 1)? }
+        self.found(&columns, docs, facets, approx)
+    }
+
+    /// 完整評分並精確統計，不做任何取捨
+    pub fn search_exact(&self, p: &Params) -> Result<Found> {
         let (s, q) = (self.handle().reader.searcher(), self.query(p));
         let top = TopDocs::with_limit(PAGE).and_offset((p.page.unwrap_or(1).clamp(1, MAX_PAGE) - 1) * PAGE);
         let (docs, facets) = if p.sort.as_deref() == Some("new") || p.q.trim().is_empty() {
@@ -421,9 +554,13 @@ impl Engine {
             let (d, c) = s.search(&q, &(top.order_by_score(), Facets))?;
             (d.into_iter().map(|x| x.1).collect(), c)
         };
+        self.found(&self.handle().columns(&s)?, docs, facets, false)
+    }
+
+    fn found(&self, columns: &[Columns], docs: Vec<DocAddress>, facets: Counts, approx: bool) -> Result<Found> {
         let mut ids = vec![];
         for d in docs {
-            ids.extend(s.segment_reader(d.segment_ord).fast_fields().u64("id")?.first(d.doc_id).map(|i| i as i64));
+            ids.extend(columns[d.segment_ord as usize].id.first(d.doc_id).map(|i| i as i64));
         }
         let mut kinds: Vec<_> = facets.kinds.iter().enumerate().filter(|x| *x.1 > 0).map(|(k, n)| (k as i16, *n)).collect();
         kinds.sort_by_key(|x| std::cmp::Reverse(x.1));
@@ -431,7 +568,7 @@ impl Engine {
         langs.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         langs.truncate(10);
         let decades = facets.decades.iter().enumerate().rev().filter(|x| *x.1 > 0).map(|(d, n)| (d as i16 * 10, *n)).take(12).collect();
-        Ok(Found { total: facets.total, ids, kinds, langs, decades })
+        Ok(Found { total: facets.total, approx, ids, kinds, langs, decades })
     }
 
     /// 權威異動後，找出用到那些寫法的書目，排入重新索引。
@@ -504,6 +641,39 @@ impl Engine {
     }
 }
 
+/// 抽樣時每 16 個視窗取 1 個；估計筆數低於門檻就改算精確值
+const STRIDE: u32 = 16;
+const EXACT_BELOW: u64 = 100_000;
+/// 視窗取小一點、分散到整份索引，同一批匯入的相似書目才不會讓估計偏掉
+const WINDOW: u32 = 512;
+
+/// 統計總數與分面，不算分。stride 大於 1 時只看等距的視窗，中間直接跳過
+fn sample(s: &Searcher, columns: &[Columns], w: &dyn Weight, stride: u32) -> Result<Counts> {
+    let mut all = vec![];
+    for (ord, r) in s.segment_readers().iter().enumerate() {
+        let (mut c, mut d) = (SegCounts::new(columns[ord].clone()), w.scorer(r, 1.0)?);
+        let (alive, max) = (r.alive_bitset(), r.max_doc());
+        // 各區段從不同的視窗開始，避免小區段永遠只取到開頭
+        let mut from = if stride > 1 { (ord as u32 * 7 % stride) * WINDOW } else { 0 };
+        let len = if stride > 1 { WINDOW } else { max };
+        while from < max {
+            let to = from.saturating_add(len).min(max);
+            if d.doc() < from {
+                d.seek(from);
+            }
+            while d.doc() < to {
+                if alive.is_none_or(|a| a.is_alive(d.doc())) {
+                    c.collect(d.doc(), 0.0);
+                }
+                d.advance();
+            }
+            from = from.saturating_add(len.saturating_mul(stride));
+        }
+        all.push(c.harvest());
+    }
+    Ok(Facets.merge_fruits(all)?)
+}
+
 /// 一次掃描同時算出總數與三種分面
 struct Facets;
 
@@ -529,7 +699,7 @@ impl Collector for Facets {
     type Child = SegCounts;
     fn for_segment(&self, _: SegmentOrdinal, s: &SegmentReader) -> tantivy::Result<SegCounts> {
         let f = s.fast_fields();
-        Ok(SegCounts { c: Counts { decades: vec![0; 256], ..Default::default() }, kind: f.u64("kind")?, year: f.u64("year")?, lang: f.u64("lang")?, run: (0, 0) })
+        Ok(SegCounts::new(Columns { id: f.u64("id")?, kind: f.u64("kind")?, year: f.u64("year")?, lang: f.u64("lang")? }))
     }
     fn requires_scoring(&self) -> bool {
         false
@@ -546,7 +716,17 @@ impl Collector for Facets {
     }
 }
 
+impl Counts {
+    fn scale(&mut self, n: u64) {
+        self.total *= n;
+        self.kinds.iter_mut().chain(&mut self.decades).chain(self.langs.values_mut()).for_each(|x| *x *= n);
+    }
+}
+
 impl SegCounts {
+    fn new(x: Columns) -> Self {
+        SegCounts { c: Counts { decades: vec![0; 256], ..Default::default() }, kind: x.kind, year: x.year, lang: x.lang, run: (0, 0) }
+    }
     fn flush(&mut self) {
         if self.run.1 > 0 {
             *self.c.langs.entry(self.run.0).or_default() += self.run.1;

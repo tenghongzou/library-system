@@ -34,5 +34,6 @@ details{margin:16px 0}summary{cursor:pointer}.plainlist{list-style:none;padding:
 .name{display:grid;grid-template-columns:120px 1fr;gap:4px 8px;margin:8px 0}.name small{grid-column:2}.name small:empty{display:none}.names .meta{margin:4px 0}
 .inline{display:flex;gap:8px;align-items:center}.inline input{max-width:90px}.rules input{max-width:90px;padding:5px 8px!important}.pre{white-space:pre-wrap}
 nav.sub{margin:0 0 20px}nav.sub [aria-current]{font-weight:700;text-decoration:none;color:var(--fg)}.inline .wide{max-width:190px}td details{margin:6px 0}label>input:not([type=checkbox],[type=radio]),label>textarea{margin-top:4px}
+.qr{background:#fff;width:max-content;padding:8px;border-radius:6px}.qr svg{display:block;width:220px;height:220px}ul.secret{list-style:none;padding:0;font-size:1.1rem}.week input{width:20px;height:20px}
 .time{white-space:nowrap;font-variant-numeric:tabular-nums}
 @media(max-width:720px){.cols{grid-template-columns:minmax(0,1fr)}aside{order:2}}

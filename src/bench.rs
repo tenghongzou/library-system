@@ -223,6 +223,27 @@ pub async fn search(pool: &Pool, engine: Arc<Engine>, clients: usize, secs: u64)
     drop(c);
     let pick = |n: usize| titles.iter().map(|t| text::query_units(t).into_iter().map(|u| u.concat()).filter(|w| w.chars().count() > 1).take(n).collect::<Vec<_>>().join(" ")).filter(|q| !q.is_empty()).map(|q| Params { q, ..Default::default() }).collect::<Vec<_>>();
     let common = ["history", "臺北", "車站", "music", "united states", "letters", "東京 街景", "china"].map(|q| Params { q: q.into(), ..Default::default() });
+    // 與完整評分比較：前 20 名重疊多少、總數估計差多少
+    let (mut same, mut n, mut off) = (0usize, 0usize, vec![]);
+    let narrowed = common.clone().map(|p| Params { kind: Some(8), from: Some(1900), ..p });
+    for p in pick(1).iter().take(40).chain(pick(3).iter().take(40)).chain(&common).chain(&narrowed) {
+        let (a, b) = (engine.search_uncached(p)?, engine.search_exact(p)?);
+        same += a.ids.iter().filter(|i| b.ids.contains(i)).count();
+        n += b.ids.len();
+        if a.approx { off.push((a.total as f64 / b.total as f64 - 1.0).abs() * 100.0) } else { anyhow::ensure!(a.total == b.total && a.kinds == b.kinds && a.langs == b.langs, "精確統計不一致：{p:?}") }
+    }
+    println!("與完整評分比較：前 20 名重疊 {:.1}%，{} 次估計的總數平均誤差 {:.2}%、最大 {:.2}%", same as f64 * 100.0 / n.max(1) as f64, off.len(), off.iter().sum::<f64>() / off.len().max(1) as f64, off.iter().fold(0.0f64, |a, b| a.max(*b)));
+    // 列出最慢的查詢，知道時間花在哪種情況
+    let mut slow = vec![];
+    for p in pick(1).iter().rev().take(60).chain(pick(3).iter().rev().take(60)).cloned().chain(common.iter().flat_map(|p| [None, Some(1), Some(8)].map(|k| Params { kind: k, ..p.clone() }))) {
+        let t = Instant::now();
+        let f = engine.search_uncached(&p)?;
+        slow.push((t.elapsed(), p.q, p.kind, f.total));
+    }
+    slow.sort_by_key(|x| std::cmp::Reverse(x.0));
+    for (t, q, k, n) in slow.iter().take(8) {
+        println!("較慢：{:.0} ms「{q}」類型 {k:?}，{n} 筆", t.as_secs_f64() * 1000.0);
+    }
     // 前三組刻意繞過快取，量的是真正的搜尋成本
     let sets: [(&str, Vec<Params>); 4] = [
         ("書名三詞", pick(3)),

@@ -15,7 +15,7 @@ pub const ADMIN: &str = "admin";
 /// 新增角色時，資料庫 staff.roles 的檢查條件也要一起改
 pub const ROLES: [(&str, &str); 5] = [(CIRC, "流通"), (CATALOG, "編目"), (ACQ, "採訪"), (AUDIT, "稽核"), (ADMIN, "帳號管理")];
 
-pub const ACTIONS: [(&str, &str); 50] = [
+pub const ACTIONS: [(&str, &str); 55] = [
     ("checkout", "借書"), ("checkin", "還書"), ("renew", "續借"), ("patron_view", "查閱讀者"),
     ("record_add", "新增書目"), ("record_edit", "修改書目"), ("record_delete", "刪除書目"), ("record_restore", "還原書目"), ("item_add", "新增館藏"), ("item_edit", "修改館藏"),
     ("auth_add", "新增權威"), ("auth_edit", "修改權威"), ("auth_delete", "刪除權威"),
@@ -23,11 +23,12 @@ pub const ACTIONS: [(&str, &str); 50] = [
     ("patron_save", "修改讀者"), ("patron_reset", "重設讀者密碼"), ("rule_edit", "修改規則"), ("terminal_add", "新增自助機"), ("terminal_edit", "修改自助機"), ("target_edit", "修改外館"),
     ("vendor_save", "修改廠商"), ("fund_save", "修改預算"), ("fund_spend", "直接支出"), ("order_place", "下訂"), ("order_receive", "到貨驗收"), ("order_pay", "核銷"), ("order_cancel", "取消訂購"),
     ("suggest", "薦購"), ("suggest_reply", "回覆薦購"), ("serial_save", "修改訂閱"), ("serial_receive", "期刊點收"), ("serial_edit", "修改期別"), ("serial_claim", "催缺"), ("eres_save", "修改電子資源"), ("eres_list", "匯入期刊清單"), ("eres_delete", "刪除電子資源"),
+    ("calendar", "修改休館日"), ("backup", "執行備份"), ("setting", "修改設定"), ("totp_on", "啟用兩步驟驗證"), ("totp_off", "解除兩步驟驗證"),
     ("login", "登入"), ("login_fail", "登入失敗"), ("logout", "登出"), ("denied", "權限不足"),
     ("password", "更改密碼"), ("staff_add", "新增帳號"), ("staff_edit", "修改帳號"), ("staff_reset", "重設密碼"),
 ];
 
-const MAX_FAILED: i32 = 10;
+pub const MAX_FAILED: i32 = 10;
 /// 閒置 2 小時或登入滿 12 小時就要重新登入
 pub const ALIVE: &str = "last_seen > now() - interval '2 hours' AND s.created_at > now() - interval '12 hours'";
 
@@ -51,6 +52,10 @@ pub struct Me {
     pub branch: String,
     pub roles: Vec<String>,
     pub must_change: bool,
+    /// 已啟用兩步驟驗證
+    pub totp: bool,
+    /// 館方要求但還沒啟用
+    pub must_totp: bool,
     pub token: Vec<u8>,
 }
 impl Me {
@@ -74,7 +79,7 @@ pub fn new_token() -> Res<String> {
     Ok(random::<32>()?.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-fn random<const N: usize>() -> Res<[u8; N]> {
+pub fn random<const N: usize>() -> Res<[u8; N]> {
     let mut b = [0; N];
     getrandom::fill(&mut b).map_err(|e| Internal(e.to_string()))?;
     Ok(b)
@@ -147,10 +152,14 @@ pub async fn login(pool: &Pool, username: &str, pw: String, ip: Option<IpAddr>) 
         let token = new_token()?;
         let tx = c.transaction().await?;
         // 再比對一次雜湊：核對期間密碼可能剛被重設，或帳號剛被停用
-        let n = tx.execute("UPDATE staff SET failed = 0, locked_until = NULL WHERE id = $1 AND pw_hash = $2 AND NOT disabled", &[&id, &h]).await?;
-        if n == 1 {
-            tx.execute("INSERT INTO session (token_hash, staff_id) VALUES ($1, $2)", &[&digest(&token), &id]).await?;
-            log(&tx, &By { staff: Some(id), ip, ..Default::default() }, "login", &username, "").await?;
+        // 有兩步驟驗證時還不算登入，也不歸零失敗次數：否則知道密碼的人可以無限次猜驗證碼
+        let r = tx.query_opt("UPDATE staff SET failed = CASE WHEN totp_on THEN failed ELSE 0 END, locked_until = CASE WHEN totp_on THEN locked_until END WHERE id = $1 AND pw_hash = $2 AND NOT disabled RETURNING totp_on", &[&id, &h]).await?;
+        if let Some(r) = r {
+            let pending: bool = r.get(0);
+            tx.execute("INSERT INTO session (token_hash, staff_id, pending) VALUES ($1, $2, $3)", &[&digest(&token), &id, &pending]).await?;
+            if !pending {
+                log(&tx, &By { staff: Some(id), ip, ..Default::default() }, "login", &username, "").await?;
+            }
             tx.commit().await?;
             return Ok(Some(token));
         }
@@ -169,14 +178,19 @@ pub fn digest(token: &str) -> Vec<u8> {
 pub async fn session(pool: &Pool, token: &str, ip: Option<IpAddr>) -> Res<Option<Me>> {
     let (c, token) = (pool.get().await?, digest(token));
     let s = c.prepare_cached(&format!(
-        "SELECT u.id, u.username, u.name, b.name, u.roles, u.must_change, s.last_seen < now() - interval '1 minute', u.branch_id
-         FROM session s JOIN staff u ON u.id = s.staff_id JOIN branch b ON b.id = u.branch_id WHERE token_hash = $1 AND NOT u.disabled AND {ALIVE}")).await?;
+        "SELECT u.id, u.username, u.name, b.name, u.roles, u.must_change, s.last_seen < now() - interval '1 minute', u.branch_id, u.totp_on, EXISTS (SELECT 1 FROM setting WHERE key = 'require_totp')
+         FROM session s JOIN staff u ON u.id = s.staff_id JOIN branch b ON b.id = u.branch_id WHERE token_hash = $1 AND NOT s.pending AND NOT u.disabled AND {ALIVE}")).await?;
     let Some(r) = c.query_opt(&s, &[&token]).await? else { return Ok(None) };
     if r.get(6) {
         c.execute("UPDATE session SET last_seen = now() WHERE token_hash = $1", &[&token]).await?;
     }
     let id = r.get(0);
-    Ok(Some(Me { by: By { staff: Some(id), ip, branch: Some(r.get(7)), via: None }, id, username: r.get(1), name: r.get(2), branch: r.get(3), roles: r.get(4), must_change: r.get(5), token }))
+    Ok(Some(Me { by: By { staff: Some(id), ip, branch: Some(r.get(7)), via: None }, id, username: r.get(1), name: r.get(2), branch: r.get(3), roles: r.get(4), must_change: r.get(5), totp: r.get(8), must_totp: r.get::<_, bool>(9) && !r.get::<_, bool>(8), token }))
+}
+
+/// 密碼已通過、正在等驗證碼
+pub async fn pending(pool: &Pool, token: &str) -> Res<bool> {
+    Ok(pool.get().await?.query_opt("SELECT 1 FROM session WHERE token_hash = $1 AND pending AND created_at > now() - interval '5 minutes'", &[&digest(token)]).await?.is_some())
 }
 
 pub async fn logout(pool: &Pool, me: &Me) -> Res<()> {
@@ -188,7 +202,7 @@ pub async fn logout(pool: &Pool, me: &Me) -> Res<()> {
 }
 
 pub async fn purge_sessions(pool: &Pool) -> Res<()> {
-    pool.get().await?.execute(&format!("DELETE FROM session s WHERE NOT ({ALIVE})"), &[]).await?;
+    pool.get().await?.execute(&format!("DELETE FROM session s WHERE NOT ({ALIVE}) OR (pending AND created_at < now() - interval '10 minutes')"), &[]).await?;
     pool.get().await?.execute(&format!("DELETE FROM patron_session s WHERE NOT ({ALIVE})"), &[]).await?;
     Ok(())
 }
@@ -312,7 +326,8 @@ pub async fn bootstrap(pool: &Pool, username: &str) -> Res<String> {
     let mut c = pool.get().await?;
     let tx = c.transaction().await?;
     tx.execute("UPDATE staff SET roles = $1, disabled = false WHERE id = $2", &[&roles, &id]).await?;
-    log(&tx, &by, "staff_edit", username, &format!("主機指令：啟用帳號；權限：{}", role_names(&roles))).await?;
+    crate::totp::clear(&tx, id).await?;
+    log(&tx, &by, "staff_edit", username, &format!("主機指令：啟用帳號、解除兩步驟驗證；權限：{}", role_names(&roles))).await?;
     tx.commit().await?;
     drop(c);
     Ok(reset(pool, &by, id).await?.1)

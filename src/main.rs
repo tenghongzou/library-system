@@ -4,7 +4,9 @@ mod auth;
 mod authority;
 mod authority_import;
 mod authority_page;
+mod backup;
 mod bench;
+mod calendar;
 mod catalog;
 mod catalog_page;
 mod circ;
@@ -23,6 +25,7 @@ mod serial;
 mod sip;
 mod staff;
 mod text;
+mod totp;
 mod web;
 mod z3950;
 
@@ -95,6 +98,35 @@ enum Cmd {
         /// Z39.50 的監聽位址，例如 0.0.0.0:210
         #[arg(long, env = "LIBRARY_Z3950_LISTEN")]
         z3950: Option<String>,
+        /// 系統出問題（例如備份失敗）時通知的 Email，需要先設定寄信
+        #[arg(long, env = "LIBRARY_ALERT_EMAIL")]
+        alert_email: Option<String>,
+        /// 每天自動備份的目錄；不設定就不備份
+        #[arg(long, env = "LIBRARY_BACKUP_DIR")]
+        backup_dir: Option<PathBuf>,
+        /// 幾點之後備份（台灣時間）
+        #[arg(long, env = "LIBRARY_BACKUP_HOUR", default_value_t = 3, value_parser = clap::value_parser!(u32).range(0..24))]
+        backup_hour: u32,
+        /// 執行 pg_dump 的前置指令，例如「docker exec -i library-db」
+        #[arg(long, env = "LIBRARY_PG_TOOLS", default_value = "")]
+        pg_tools: String,
+    },
+    /// 立即備份資料庫
+    Backup {
+        #[arg(long, env = "LIBRARY_BACKUP_DIR")]
+        dir: PathBuf,
+        #[arg(long, env = "LIBRARY_PG_TOOLS", default_value = "")]
+        pg_tools: String,
+    },
+    /// 把備份還原到一個新的資料庫並核對，不會動到現有資料庫
+    Restore {
+        /// 備份檔（.dump），旁邊要有同名的 .json
+        file: PathBuf,
+        /// 新資料庫的名稱
+        #[arg(long)]
+        to: String,
+        #[arg(long, env = "LIBRARY_PG_TOOLS", default_value = "")]
+        pg_tools: String,
     },
     /// 建立管理員帳號並印出臨時密碼；帳號已存在時重設密碼、解除停用並補齊權限
     Admin { username: String },
@@ -113,12 +145,22 @@ enum Cmd {
         clients: usize,
         #[arg(long, default_value_t = 10)]
         secs: u64,
+        /// 只測搜尋
+        #[arg(long)]
+        search_only: bool,
+        /// 同時查詢數
+        #[arg(long, default_value_t = 8)]
+        searchers: usize,
     },
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    dotenvy::dotenv().ok();
+    // 沒有 .env 沒關係；有卻寫錯就要停下來，否則錯誤那行之後的設定會全部默默失效
+    match dotenvy::dotenv() {
+        Err(e) if !e.not_found() => anyhow::bail!(".env 格式錯誤：{e}。含空格的值要加引號"),
+        _ => {}
+    }
     let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,tantivy=warn,tokio_postgres=warn".into());
     tracing_subscriber::fmt().with_env_filter(filter).init();
     let Cli { database_url: url, data, cmd } = Cli::parse();
@@ -147,13 +189,24 @@ async fn main() -> Result<()> {
             println!("已索引 {n} 筆書目，{:.0} 秒", t.elapsed().as_secs_f64());
         }
         Cmd::Stat => db::refresh_stat(&mut db::connect(&url).await?).await?,
-        Cmd::Serve { listen, smtp_url, mail_from, public_url, sip, z3950 } => {
+        Cmd::Serve { listen, smtp_url, mail_from, public_url, sip, z3950, alert_email, backup_dir, backup_hour, pg_tools } => {
             let mailer = match (smtp_url.filter(|s| !s.is_empty()), mail_from) {
                 (Some(u), Some(f)) => Some(notice::Mailer::new(&u, &f, &public_url)?),
                 (Some(_), None) => anyhow::bail!("設定 LIBRARY_SMTP_URL 時也要設定 LIBRARY_MAIL_FROM"),
                 _ => None,
             };
-            web::serve(&url, &root, &listen, mailer, sip.filter(|s| !s.is_empty()), z3950.filter(|s| !s.is_empty())).await?
+            let full = |s: Option<String>| s.filter(|s| !s.is_empty());
+            let backup = backup_dir.filter(|d| !d.as_os_str().is_empty()).map(|dir| (backup::Settings { url: url.clone(), dir, tools: backup::tools(&pg_tools) }, backup_hour));
+            web::serve(&url, &root, &listen, web::Options { mailer, alert_to: full(alert_email), sip: full(sip), z3950: full(z3950), backup }).await?
+        }
+        Cmd::Backup { dir, pg_tools } => {
+            let (p, n) = backup::backup(&backup::Settings { url, dir, tools: backup::tools(&pg_tools) }).await?;
+            println!("已備份到 {}，{} MB，{:.0} 秒", p.display(), n >> 20, t.elapsed().as_secs_f64());
+        }
+        Cmd::Restore { file, to, pg_tools } => {
+            let n = backup::restore(&backup::Settings { url, dir: PathBuf::new(), tools: backup::tools(&pg_tools) }, &file, &to).await?;
+            println!("已還原到資料庫 {to}，{n} 張資料表筆數全部相符，{:.0} 秒", t.elapsed().as_secs_f64());
+            println!("確認無誤後，把 DATABASE_URL 改成這個資料庫，再執行 reindex。");
         }
         Cmd::Admin { username } => {
             db::migrate(&url).await?;
@@ -164,10 +217,12 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::Seed { records, items, workers } => bench::seed(&url, records, items, workers).await?,
-        Cmd::Bench { clients, secs } => {
+        Cmd::Bench { clients, secs, search_only, searchers } => {
             let pool = db::pool(&url, clients)?;
-            bench::circulation(&pool, clients, secs).await?;
-            bench::search(&pool, Arc::new(index::Engine::new(&root)?), 8, secs).await?;
+            if !search_only {
+                bench::circulation(&pool, clients, secs).await?;
+            }
+            bench::search(&pool, Arc::new(index::Engine::new(&root)?), searchers, secs).await?;
         }
     }
     Ok(())

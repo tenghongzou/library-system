@@ -82,6 +82,9 @@ pub async fn guard(State(g): State<Guard>, Extension(ip): Extension<Ip>, mut req
         if me.must_change {
             return refuse(StatusCode::FORBIDDEN, "請先更改臨時密碼", Some("/account"));
         }
+        if me.must_totp {
+            return refuse(StatusCode::FORBIDDEN, "請先啟用兩步驟驗證", Some("/account/2fa"));
+        }
         if !me.has(role) {
             let what = ROLES.iter().find(|r| r.0 == role).map_or(role, |r| r.1);
             let r = async { auth::log(&g.app.pool.get().await?, &me.by, "denied", what, "").await?; Ok::<_, CircError>(()) }.await;
@@ -102,11 +105,11 @@ pub type User = Extension<Arc<Me>>;
 
 pub fn page(me: &Me, title: &str, body: Markup) -> Markup {
     layout(title, html! {
-        @if !me.must_change {
+        @if !me.must_change && !me.must_totp {
             @if me.has(CIRC) { a href="/desk" { "流通櫃檯" } a href="/patrons" { "讀者" } a href="/holds" { "預約" } }
             @if me.has(CATALOG) { a href="/catalog" { "編目" } a href="/authority" { "權威" } }
             @if me.has(ACQ) { a href="/acq" { "採訪" } }
-            @if me.has(ADMIN) { a href="/staff" { "館員帳號" } a href="/rules" { "規則" } a href="/terminals" { "自助機" } a href="/targets" { "外館" } }
+            @if me.has(ADMIN) { a href="/staff" { "館員帳號" } a href="/rules" { "規則" } a href="/terminals" { "自助機" } a href="/targets" { "外館" } a href="/calendar" { "休館" } a href="/backup" { "備份" } }
             @if me.has(AUDIT) { a href="/audit" { "稽核紀錄" } }
         }
         a href="/account" { (me.name) }
@@ -115,7 +118,7 @@ pub fn page(me: &Me, title: &str, body: Markup) -> Markup {
 }
 
 fn start(me: &Me) -> &'static str {
-    if me.must_change { "/account" } else if me.has(CIRC) { "/desk" } else if me.has(CATALOG) { "/catalog" } else if me.has(ACQ) { "/acq" } else if me.has(ADMIN) { "/staff" } else if me.has(AUDIT) { "/audit" } else { "/account" }
+    if me.must_change { "/account" } else if me.must_totp { "/account/2fa" } else if me.has(CIRC) { "/desk" } else if me.has(CATALOG) { "/catalog" } else if me.has(ACQ) { "/acq" } else if me.has(ADMIN) { "/staff" } else if me.has(AUDIT) { "/audit" } else { "/account" }
 }
 
 fn login_page(error: Option<&str>) -> Markup {
@@ -130,11 +133,122 @@ fn login_page(error: Option<&str>) -> Markup {
     })
 }
 
-pub async fn login_form(State(a): S, Extension(ip): Extension<Ip>, h: HeaderMap) -> Result<Response, Fail> {
+#[derive(Deserialize)]
+pub struct Restart {
+    restart: Option<u8>,
+}
+pub async fn login_form(State(a): S, Extension(ip): Extension<Ip>, Query(q): Query<Restart>, h: HeaderMap) -> Result<Response, Fail> {
+    if q.restart.is_some() {
+        return Ok(login_page(None).into_response());
+    }
     if let Some(t) = cookie(&h, COOKIE) && let Some(me) = auth::session(&a.pool, t, ip.0).await? {
         return Ok(Redirect::to(start(&me)).into_response());
     }
+    if let Some(t) = cookie(&h, COOKIE) && auth::pending(&a.pool, t).await? {
+        return Ok(code_page(None).into_response());
+    }
     Ok(login_page(None).into_response())
+}
+
+fn code_page(error: Option<&str>) -> Markup {
+    layout("兩步驟驗證", html! {}, html! {
+        h1 { "兩步驟驗證" }
+        form.narrow method="post" action="/login/code" {
+            (notice(error.map(Err)))
+            label for="code" { "驗證器 App 顯示的 6 位數" } input #code name="code" required autofocus autocomplete="one-time-code" inputmode="numeric" maxlength="30";
+            p.meta { "手機不在身邊時，可以輸入一組還原碼。" }
+            button { "登入" }
+        }
+        p { a href="/login?restart=1" { "用其他帳號登入" } }
+    })
+}
+#[derive(Deserialize)]
+pub struct Code {
+    #[serde(default)]
+    code: String,
+    #[serde(default)]
+    password: String,
+}
+pub async fn login_code(State(a): S, Extension(ip): Extension<Ip>, h: HeaderMap, Form(f): Form<Code>) -> Result<Response, Fail> {
+    let Some(t) = cookie(&h, COOKIE) else { return Ok(Redirect::to("/login").into_response()) };
+    match crate::totp::confirm(&a.pool, t, &f.code, ip.0).await? {
+        Some(t) => Ok(([(header::SET_COOKIE, format!("{COOKIE}={t}; {COOKIE_ATTR}"))], Redirect::to("/login")).into_response()),
+        None if auth::pending(&a.pool, t).await? => Ok((StatusCode::UNAUTHORIZED, code_page(Some("驗證碼不正確或已用過，請等下一組。連續錯誤太多次會暫停登入 15 分鐘。"))).into_response()),
+        None => Ok((StatusCode::UNAUTHORIZED, login_page(Some("等待太久，請重新輸入密碼。"))).into_response()),
+    }
+}
+
+async fn totp_page(a: &App, me: &Me, error: Option<&str>) -> Result<Markup, Fail> {
+    let required = a.pool.get().await?.query_opt("SELECT 1 FROM setting WHERE key = 'require_totp'", &[]).await?.is_some();
+    if me.totp {
+        let left: i64 = a.pool.get().await?.query_one("SELECT count(*) FROM staff_recovery WHERE staff_id = $1", &[&me.id]).await?.get(0);
+        return Ok(page(me, "兩步驟驗證", html! {
+            p { a href="/account" { "回我的帳號" } } h1 { "兩步驟驗證" } (notice(error.map(Err)))
+            p.yes { "已啟用。還有 " (left) " 組還原碼可用。" }
+            @if required { p { "館方要求所有館員啟用，不能自行關閉。換手機時請管理員協助解除，再重新設定。" } } @else {
+                form.narrow method="post" action="/account/2fa/off" { label for="password" { "輸入密碼以關閉（換手機時也用這個方式重新設定）" } input #password type="password" name="password" required autocomplete="current-password"; button.danger { "關閉兩步驟驗證" } }
+            }
+        }));
+    }
+    let key = crate::totp::setup_key(&a.pool, me).await?;
+    let text = crate::totp::base32(&key);
+    Ok(page(me, "兩步驟驗證", html! {
+        p { a href="/account" { "回我的帳號" } } h1 { "啟用兩步驟驗證" }
+        @if me.must_totp { p.no { "館方要求所有館員啟用後才能使用系統。" } }
+        (notice(error.map(Err)))
+        ol { li { "在手機安裝驗證器 App，例如 Google Authenticator 或 Microsoft Authenticator。" } li { "用 App 掃描下方圖碼，或手動輸入金鑰。" } li { "輸入 App 顯示的 6 位數完成設定。" } }
+        div.qr { (maud::PreEscaped(crate::totp::qr(&me.username, &key)?)) }
+        p { "金鑰：" code { (text.as_bytes().chunks(4).map(|c| std::str::from_utf8(c).unwrap_or_default()).collect::<Vec<_>>().join(" ")) } }
+        form.narrow method="post" action="/account/2fa" { label for="code" { "6 位數驗證碼" } input #code name="code" required autocomplete="one-time-code" inputmode="numeric" maxlength="10"; button { "啟用" } }
+    }))
+}
+pub async fn totp(State(a): S, Extension(me): User) -> Result<Markup, Fail> {
+    totp_page(&a, &me, None).await
+}
+pub async fn totp_enable(State(a): S, Extension(me): User, Form(f): Form<Code>) -> Result<Response, Fail> {
+    if me.must_change {
+        return Ok(Redirect::to("/account").into_response());
+    }
+    match crate::totp::enable(&a.pool, &me, &f.code).await {
+        Ok(codes) => Ok(page(&Me { totp: true, must_totp: false, ..(*me).clone() }, "還原碼", html! {
+            h1 { "已啟用，請保存還原碼" }
+            p { "手機遺失時，每一組可以代替驗證碼使用一次。離開此頁後就無法再看到，請抄下或列印，不要存在同一支手機。" }
+            ul.secret { @for c in &codes { li { (c) } } }
+            p { a.button href=(start(&Me { totp: true, must_totp: false, ..(*me).clone() })) { "我已保存" } }
+        }).into_response()),
+        Err(CircError::Denied(m)) => Ok((StatusCode::CONFLICT, totp_page(&a, &me, Some(m)).await?).into_response()),
+        Err(e) => Err(e.into()),
+    }
+}
+pub async fn totp_disable(State(a): S, Extension(me): User, Form(f): Form<Code>) -> Result<Response, Fail> {
+    let c = a.pool.get().await?;
+    let required = c.query_opt("SELECT 1 FROM setting WHERE key = 'require_totp'", &[]).await?.is_some();
+    drop(c);
+    if required {
+        return Ok((StatusCode::CONFLICT, totp_page(&a, &me, Some("館方要求啟用，不能自行關閉")).await?).into_response());
+    }
+    if auth::verify(&a.pool, auth::Who::Staff, &me.username, f.password).await?.is_none() {
+        return Ok((StatusCode::CONFLICT, totp_page(&a, &me, Some("密碼不正確")).await?).into_response());
+    }
+    crate::totp::disable(&a.pool, &me.by, me.id).await?;
+    Ok(Redirect::to("/account").into_response())
+}
+/// 管理員替遺失手機的館員解除
+pub async fn totp_reset(State(a): S, Extension(me): User, Path(id): Path<i64>) -> Result<Redirect, Fail> {
+    if id == me.id {
+        return Err(Fail(StatusCode::CONFLICT, "請到「我的帳號」處理自己的兩步驟驗證".into()));
+    }
+    crate::totp::disable(&a.pool, &me.by, id).await?;
+    Ok(Redirect::to(&format!("/staff/{id}")))
+}
+pub async fn require_totp(State(a): S, Extension(me): User, Form(raw): Form<Vec<(String, String)>>) -> Result<Redirect, Fail> {
+    let on = raw.iter().any(|x| x.0 == "on");
+    let mut c = a.pool.get().await?;
+    let tx = c.transaction().await?;
+    if on { tx.execute("INSERT INTO setting VALUES ('require_totp', 'on') ON CONFLICT DO NOTHING", &[]).await?; } else { tx.execute("DELETE FROM setting WHERE key = 'require_totp'", &[]).await?; }
+    auth::log(&tx, &me.by, "setting", "要求兩步驟驗證", if on { "開啟" } else { "關閉" }).await?;
+    tx.commit().await?;
+    Ok(Redirect::to("/staff"))
 }
 
 #[derive(Deserialize)]
@@ -158,6 +272,7 @@ fn account_page(me: &Me, msg: Option<Result<&str, &str>>) -> Markup {
     page(me, "我的帳號", html! {
         h1 { (me.name) }
         dl { dt { "帳號" } dd { (me.username) } dt { "館別" } dd { (me.branch) } dt { "權限" } dd { (auth::role_names(&me.roles)) } }
+        @if !me.must_change { p { a href="/account/2fa" { "兩步驟驗證" } "：" @if me.totp { span.yes { "已啟用" } } @else { "未啟用" } } }
         h2 { "更改密碼" }
         @if me.must_change { p { "你目前使用臨時密碼，更改後才能開始使用。" } }
         (notice(msg))
@@ -228,8 +343,9 @@ fn fields(a: &Account, branches: &Branches) -> Markup {
 
 async fn list_page(a: &App, me: &Me, form: &Account, msg: Option<Result<&str, &str>>) -> Result<Markup, Fail> {
     let rows = a.pool.get().await?.query(
-        "SELECT u.id, u.username, u.name, b.name, u.roles, u.disabled, u.locked_until > now(), u.must_change
+        "SELECT u.id, u.username, u.name, b.name, u.roles, u.disabled, u.locked_until > now(), u.must_change, u.totp_on
          FROM staff u JOIN branch b ON b.id = u.branch_id ORDER BY u.disabled, u.username", &[]).await?;
+    let required = a.pool.get().await?.query_opt("SELECT 1 FROM setting WHERE key = 'require_totp'", &[]).await?.is_some();
     let branches = branches(a).await?;
     Ok(page(me, "館員帳號", html! {
         h1 { "館員帳號" }
@@ -238,9 +354,10 @@ async fn list_page(a: &App, me: &Me, form: &Account, msg: Option<Result<&str, &s
             tbody { @for r in &rows { tr {
                 td { a href=(format!("/staff/{}", r.get::<_, i64>(0))) { (r.get::<_, String>(1)) } } td { (r.get::<_, String>(2)) } td { (r.get::<_, String>(3)) }
                 td { (auth::role_names(&r.get::<_, Vec<String>>(4))) }
-                td { @if r.get(5) { span.no { "停用" } } @else if r.get::<_, Option<bool>>(6) == Some(true) { span.no { "暫時鎖定" } } @else if r.get(7) { "尚未更改臨時密碼" } @else { "使用中" } }
+                td { @if r.get(5) { span.no { "停用" } } @else if r.get::<_, Option<bool>>(6) == Some(true) { span.no { "暫時鎖定" } } @else if r.get(7) { "尚未更改臨時密碼" } @else { "使用中" } @if r.get(8) { " " small { "兩步驟驗證" } } }
             } } }
         } }
+        form method="post" action="/staff/require-totp" { label { input type="checkbox" name="on" checked[required]; " 要求所有館員啟用兩步驟驗證" } button.plain { "儲存" } }
         h2 { "新增帳號" }
         (notice(msg))
         form.narrow method="post" action="/staff" autocomplete="off" {
@@ -275,7 +392,7 @@ pub async fn add(State(a): S, Extension(me): User, Form(raw): Form<Vec<(String, 
 }
 
 async fn edit_page(a: &App, me: &Me, id: i64, form: Option<&Account>, msg: Option<Result<&str, &str>>) -> Result<Markup, Fail> {
-    let r = a.pool.get().await?.query_opt("SELECT username, name, branch_id, roles, disabled FROM staff WHERE id = $1", &[&id]).await?.ok_or(Fail(StatusCode::NOT_FOUND, "查無此帳號".into()))?;
+    let r = a.pool.get().await?.query_opt("SELECT username, name, branch_id, roles, disabled, totp_on FROM staff WHERE id = $1", &[&id]).await?.ok_or(Fail(StatusCode::NOT_FOUND, "查無此帳號".into()))?;
     let now = Account { username: r.get(0), name: r.get(1), branch: r.get(2), roles: r.get(3), disabled: r.get(4) };
     let f = form.unwrap_or(&now);
     Ok(page(me, &now.username, html! {
@@ -290,6 +407,7 @@ async fn edit_page(a: &App, me: &Me, id: i64, form: Option<&Account>, msg: Optio
         h2 { "重設密碼" }
         p { "忘記密碼或帳號被鎖定時使用。會產生新的臨時密碼，並登出此帳號的所有裝置。" }
         form method="post" action=(format!("/staff/{id}/reset")) { button { "重設密碼" } }
+        @if r.get(5) { h2 { "兩步驟驗證" } p { "本人遺失手機又沒有還原碼時使用。請先確認身分。" } form method="post" action=(format!("/staff/{id}/totp-off")) { button { "解除兩步驟驗證" } } }
         @if me.has(AUDIT) { p { a href=(format!("/audit?staff={}", encode(&now.username))) { "查看此帳號的操作紀錄" } } }
     }))
 }
@@ -405,7 +523,7 @@ mod tests {
             ("GET", "/staff", ADMIN, ""), ("POST", "/staff", ADMIN, "username=!"), ("GET", "/staff/999", ADMIN, ""), ("POST", "/staff/999", ADMIN, "name=x&branch=1"), ("POST", "/staff/999/reset", ADMIN, ""),
             ("GET", "/audit", AUDIT, ""),
             ("GET", "/patrons", CIRC, ""), ("GET", "/patrons/new", CIRC, ""), ("POST", "/patrons/new", CIRC, "card="), ("GET", "/patrons/1", CIRC, ""), ("POST", "/patrons/1", CIRC, "card="), ("POST", "/patrons/1/settle", CIRC, "amount=x"), ("POST", "/patrons/999/reset", CIRC, ""), ("GET", "/holds", CIRC, ""),
-            ("GET", "/rules", ADMIN, ""), ("POST", "/rules", ADMIN, "a=x"), ("GET", "/terminals", ADMIN, ""), ("POST", "/terminals", ADMIN, "username="), ("POST", "/terminals/99", ADMIN, "what=toggle"), ("GET", "/targets", ADMIN, ""), ("POST", "/targets", ADMIN, "name="),
+            ("GET", "/rules", ADMIN, ""), ("POST", "/rules", ADMIN, "a=x"), ("GET", "/terminals", ADMIN, ""), ("POST", "/terminals", ADMIN, "username="), ("POST", "/terminals/99", ADMIN, "what=toggle"), ("GET", "/targets", ADMIN, ""), ("GET", "/calendar", ADMIN, ""), ("POST", "/calendar", ADMIN, "what=x"), ("GET", "/backup", ADMIN, ""), ("POST", "/staff/999/totp-off", ADMIN, ""), ("POST", "/targets", ADMIN, "name="),
             ("GET", "/acq", ACQ, ""), ("GET", "/vendors", ACQ, ""), ("POST", "/vendors", ACQ, "name="), ("GET", "/funds", ACQ, ""), ("POST", "/funds", ACQ, "name="), ("POST", "/funds/spend", ACQ, "note="), ("GET", "/orders", ACQ, ""), ("POST", "/orders", ACQ, "vendor=9"),
             ("GET", "/orders/9", ACQ, ""), ("POST", "/orders/9/place", ACQ, "a=1"), ("GET", "/suggestions", ACQ, ""), ("POST", "/suggestions/9", ACQ, "accept=1"), ("GET", "/serials", ACQ, ""), ("GET", "/serials/new", ACQ, ""), ("POST", "/serials/new", ACQ, "vol=x"), ("GET", "/serials/9", ACQ, ""), ("POST", "/serials/9", ACQ, "a=1"), ("POST", "/serials/9/extra", ACQ, "a=1"),
             ("GET", "/arrivals", ACQ, ""), ("GET", "/arrivals?late=1", ACQ, ""), ("POST", "/issues/9/receive", ACQ, "a=1"), ("GET", "/eres", ACQ, ""), ("GET", "/eres/new", ACQ, ""), ("POST", "/eres/new", ACQ, "name="), ("GET", "/eres/9", ACQ, ""), ("POST", "/eres/9", ACQ, "name="), ("POST", "/eres/9/list", ACQ, ""), ("POST", "/eres/9/delete", ACQ, ""),

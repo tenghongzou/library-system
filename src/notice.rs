@@ -48,6 +48,11 @@ impl Mailer {
         Ok(())
     }
 
+    /// 通知管理者系統出了問題
+    pub async fn alert(&self, to: &str, subject: &str, body: &str) -> Result<()> {
+        self.send(to, &format!("【館藏系統】{subject}"), body).await
+    }
+
     /// 寄出一則，回傳是否還有下一則。失敗時逐次拉長間隔，最多試 6 次；超過 2 天的不再寄，避免日後才設定 SMTP 時一次寄出大量舊通知
     pub async fn send_one(&self, pool: &Pool) -> Result<bool> {
         let c = pool.get().await?;
