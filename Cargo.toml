@@ -2,6 +2,11 @@
 name = "library-system"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.90"
+description = "以 2 億件館藏為目標的圖書館管理系統"
+license = "MIT"
+repository = "https://github.com/tenghongzou/library-system"
+publish = false
 
 [dependencies]
 anyhow = "1"
