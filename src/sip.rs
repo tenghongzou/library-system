@@ -262,7 +262,7 @@ async fn handle(pool: &Pool, t: &Terminal, m: &Msg<'_>) -> Option<String> {
                         return Ok(i.owed);
                     }
                 }
-                patron::settle(pool, &by, i.id, amount, false).await
+                patron::settle(pool, &by, i.id, amount, None).await
             }.await;
             let o = out().add("AA", card).add("BK", m.get("BK"));
             match r { Ok(left) => format!("38Y{}{}", now(), o.msg(format!("已收款，尚欠 {left} 元")).0), Err(e) => format!("38N{}{}", now(), o.msg(why(e)).0) }

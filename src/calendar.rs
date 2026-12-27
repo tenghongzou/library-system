@@ -73,21 +73,21 @@ async fn show(a: &App, me: &auth::Me, msg: Option<Result<&str, &str>>, typed: &s
         h2 { "每週固定休館" }
         form method="post" action="/calendar" {
             input type="hidden" name="what" value="week";
-            div.scroll { table.week { thead { tr { th { "館別" } @for d in WEEK { th { (d) } } } } tbody { @for (id, name) in &bs { tr { td { (name) } @for (d, w) in WEEK.iter().enumerate() { td { input type="checkbox" name="closed" value=(format!("{id}-{d}")) checked[week.contains(&(*id, d as i16))] aria-label=(format!("{name} 星期{w}休館")); } } } } } } }
+            div.scroll { table.week { thead { tr { th { "館別" } @for d in WEEK { th { "星期" (d) } } } } tbody { @for (id, name) in &bs { tr { th scope="row" { (name) } @for (d, w) in WEEK.iter().enumerate() { td { input type="checkbox" name="closed" value=(format!("{id}-{d}")) checked[week.contains(&(*id, d as i16))] aria-label=(format!("{name} 星期{w}休館")); } } } } } } }
             button { "儲存" }
         }
         h2 { "加入休館日" }
         form.narrow method="post" action="/calendar" {
             input type="hidden" name="what" value="days";
             label for="branch" { "適用" } select #branch name="branch" { option value="" { "全部館" } @for (id, n) in &bs { option value=(id) { (n) } } }
-            label for="days" { "日期（一行一個，可以貼上整年度）" } textarea #days name="days" rows="5" required placeholder="2027-01-01 元旦\n2027-02-05~2027-02-11 春節" { "\n" (typed) }
+            label for="days" { "日期（一行一個，可以貼上整年度）" } p.meta #dayshint { "單日寫「2027-01-01 元旦」，連續多天寫「2027-02-05~2027-02-11 春節」。" } textarea #days name="days" rows="5" required aria-describedby="dayshint" { "\n" (typed) }
             p.meta { "已借出、原本在這幾天到期的資料會一併順延。事後移除休館日不會改回來。" }
             button { "加入" }
         }
         h2 { "休館日清單" }
-        @if days.is_empty() { p { "還沒有設定。" } } @else { div.scroll { table { tbody { @for r in &days { tr {
+        @if days.is_empty() { p { "還沒有設定。" } } @else { div.scroll { table { thead { tr { th { "日期" } th { "適用" } th { "說明" } th { "操作" } } } tbody { @for r in &days { tr {
             td.time { (r.get::<_, NaiveDate>(1)) "（" (WEEK[r.get::<_, i32>(2) as usize]) "）" } td { (r.get::<_, String>(3)) } td { (r.get::<_, String>(4)) }
-            td { form method="post" action="/calendar" { input type="hidden" name="what" value="remove"; input type="hidden" name="id" value=(r.get::<_, i32>(0)); button.plain { "移除" } } }
+            td { details { summary aria-label=(format!("移除 {}", r.get::<_, NaiveDate>(1))) { "移除" } form method="post" action="/calendar" { p { "已經順延的到期日不會改回來。" } input type="hidden" name="what" value="remove"; input type="hidden" name="id" value=(r.get::<_, i32>(0)); button.danger { "移除 " (r.get::<_, NaiveDate>(1)) } } } }
         } } } } } }
     }))
 }

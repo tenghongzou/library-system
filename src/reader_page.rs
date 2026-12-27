@@ -1,7 +1,7 @@
 //! 讀者自助：借閱、續借、預約、費用與通知。
 use crate::{
     circ::{self, CircError}, catalog_page::user_error, hold, marc::kind_name, patron::{self, FEE_KINDS, Reader},
-    staff::{Ip, branches, cookie, notice}, web::{App, Fail, S, comma, encode, layout},
+    staff::{Ip, branches, cookie, field_error, notice}, ui, web::{App, Fail, S, comma, encode, page as public},
 };
 use axum::{Extension, Form, extract::{Path, Query, Request, State}, http::{StatusCode, header}, middleware::Next, response::{IntoResponse, Redirect, Response}};
 use maud::{Markup, html};
@@ -32,27 +32,27 @@ pub async fn guard(State(a): S, Extension(ip): Extension<Ip>, mut req: Request, 
     if me.must_change && !matches!(req.uri().path(), "/my/account" | "/my/logout") {
         return Redirect::to("/my/account").into_response();
     }
-    req.extensions_mut().insert(Arc::new(me));
+    let me = Arc::new(me);
+    ui::set_reader(me.clone());
+    req.extensions_mut().insert(me);
     let mut r = next.run(req).await;
     r.headers_mut().insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
     r
 }
 
 fn page(me: &Reader, title: &str, body: Markup) -> Markup {
-    layout(title, html! {
-        @if !me.must_change { a href="/my" { "我的借閱" } a href="/my/suggest" { "推薦購書" } a href="/eresources" { "電子資源" } }
-        a href="/my/account" { (me.name) }
-        form method="post" action="/my/logout" { button.plain { "登出" } }
-    }, body)
+    // 剛改完密碼時，傳進來的狀態比登入時查到的新
+    ui::set_reader(Arc::new(me.clone()));
+    public(title, body)
 }
 
 fn login_page(next: &str, error: Option<&str>) -> Markup {
-    layout("讀者登入", html! { a href="/login" { "館員登入" } }, html! {
+    public("讀者登入", html! {
         h1 { "讀者登入" }
         form.narrow method="post" action="/my/login" {
-            (notice(error.map(Err)))
+            (field_error(error))
             input type="hidden" name="next" value=(next);
-            label for="card" { "借書證號" } input #card name="card" required autofocus autocomplete="username" autocapitalize="none";
+            label for="card" { "借書證號" } input #card name="card" required autofocus aria-invalid=[error.map(|_| "true")] aria-describedby=[error.map(|_| "err")] autocomplete="username" autocapitalize="none";
             label for="password" { "密碼" } input #password type="password" name="password" required autocomplete="current-password";
             button { "登入" }
         }
@@ -87,9 +87,9 @@ pub async fn logout(State(a): S, Extension(me): Me) -> Result<Response, Fail> {
 async fn home_page(a: &App, me: &Reader, msg: Option<Result<&str, &str>>) -> Result<Markup, Fail> {
     let c = a.pool.get().await?;
     let loans = c.query(
-        "SELECT i.barcode, r.id, r.title, to_char(l.due_at AT TIME ZONE 'Asia/Taipei', 'YYYY-MM-DD'), l.due_at < now(), i.call_no FROM loan l JOIN item i ON i.id = l.item_id JOIN record r ON r.id = i.record_id WHERE l.patron_id = $1 ORDER BY l.due_at", &[&me.id]).await?;
+        "SELECT i.barcode, r.id, r.title, to_char(l.due_at AT TIME ZONE 'Asia/Taipei', 'YYYY-MM-DD'), l.due_at < now(), i.call_no, r.lang FROM loan l JOIN item i ON i.id = l.item_id JOIN record r ON r.id = i.record_id WHERE l.patron_id = $1 ORDER BY l.due_at", &[&me.id]).await?;
     let holds = c.query(
-        "SELECT h.id, r.id, r.title, h.status, b.name, to_char(h.ready_until AT TIME ZONE 'Asia/Taipei', 'YYYY-MM-DD'), (SELECT count(*) FROM hold x WHERE x.record_id = h.record_id AND x.id < h.id AND x.status = 0)
+        "SELECT h.id, r.id, r.title, h.status, b.name, to_char(h.ready_until AT TIME ZONE 'Asia/Taipei', 'YYYY-MM-DD'), (SELECT count(*) FROM hold x WHERE x.record_id = h.record_id AND x.id < h.id AND x.status = 0), r.lang
          FROM hold h JOIN record r ON r.id = h.record_id JOIN branch b ON b.id = h.branch_id WHERE h.patron_id = $1 ORDER BY h.status = 2 DESC, h.id", &[&me.id]).await?;
     let fees = c.query("SELECT f.kind, f.balance, f.note, r.title, to_char(f.created_at AT TIME ZONE 'Asia/Taipei', 'YYYY-MM-DD') FROM fee f LEFT JOIN item i ON i.id = f.item_id LEFT JOIN record r ON r.id = i.record_id WHERE f.patron_id = $1 AND f.balance > 0 ORDER BY f.id", &[&me.id]).await?;
     let notes = c.query("SELECT subject, body, to_char(created_at AT TIME ZONE 'Asia/Taipei', 'YYYY-MM-DD HH24:MI') FROM notice WHERE patron_id = $1 ORDER BY id DESC LIMIT 10", &[&me.id]).await?;
@@ -98,23 +98,24 @@ async fn home_page(a: &App, me: &Reader, msg: Option<Result<&str, &str>>) -> Res
         h1 { "我的借閱" }
         (notice(msg))
         h2 { "借閱中 " (loans.len()) " 件" }
-        @if loans.is_empty() { p { "目前沒有借閱中的資料。" } } @else { div.scroll { table {
-            thead { tr { th { "題名" } th { "到期日" } th { "" } } }
-            tbody { @for l in &loans { tr {
-                td { a href=(format!("/record/{}", l.get::<_, i64>(1))) { (l.get::<_, String>(2)) } @if let Some(x) = l.get::<_, Option<String>>(5) { " " small { (x) } } }
-                td.time { @if l.get(4) { span.no { (l.get::<_, String>(3)) " 已逾期" } } @else { (l.get::<_, String>(3)) } }
-                td { @if !l.get::<_, bool>(4) { form method="post" action="/my/renew" { input type="hidden" name="barcode" value=(l.get::<_, String>(0)); button.plain { "續借" } } } }
+        @if loans.is_empty() { p { "目前沒有借閱中的資料。" } } @else { table.stack {
+            thead { tr { th { "題名" } th { "到期日" } th { "操作" } } }
+            tbody { @for l in &loans { @let title: String = l.get(2); tr {
+                th scope="row" { a href=(format!("/record/{}", l.get::<_, i64>(1))) lang=[ui::lang(l.get(6), &title)] dir="auto" { (title) } }
+                td.time { @if l.get(4) { (ui::warn(format!("{} 已逾期，請盡快歸還", l.get::<_, String>(3)))) } @else { (l.get::<_, String>(3)) " 到期" } }
+                td { @if !l.get::<_, bool>(4) { form method="post" action="/my/renew" { input type="hidden" name="barcode" value=(l.get::<_, String>(0)); button.plain aria-label=(format!("續借「{title}」")) { "續借" } } } }
             } } }
-        } } }
+        } }
         h2 { "預約 " (holds.len()) " 筆" }
-        @if holds.is_empty() { p { "目前沒有預約。" } } @else { div.scroll { table {
-            thead { tr { th { "題名" } th { "取書館" } th { "狀態" } th { "" } } }
-            tbody { @for h in &holds { tr {
-                td { a href=(format!("/record/{}", h.get::<_, i64>(1))) { (h.get::<_, String>(2)) } } td { (h.get::<_, String>(4)) }
-                td { @match h.get::<_, i16>(3) { 2 => { span.yes { "可以取書，保留到 " (h.get::<_, String>(5)) } } 1 => { "已有館藏，正在送往取書館" } _ => { "等候中，前面還有 " (h.get::<_, i64>(6)) " 人" } } }
-                td { form method="post" action=(format!("/my/holds/{}/cancel", h.get::<_, i64>(0))) { button.plain { "取消" } } }
+        @if holds.is_empty() { p { "目前沒有預約。" } } @else { table.stack {
+            thead { tr { th { "題名" } th { "狀態" } th { "取書館" } th { "操作" } } }
+            tbody { @for h in &holds { @let title: String = h.get(2); @let ahead: i64 = h.get(6); tr {
+                th scope="row" { a href=(format!("/record/{}", h.get::<_, i64>(1))) lang=[ui::lang(h.get(7), &title)] dir="auto" { (title) } }
+                td { @match h.get::<_, i16>(3) { 2 => { (ui::ok(format!("可以取書，保留到 {}", h.get::<_, String>(5)))) } 1 => { (ui::plain("truck", "正在送往取書館")) } _ => { (ui::plain("clock", if ahead == 0 { "等候中，下一位就是你".to_string() } else { format!("等候中，前面還有 {ahead} 人") })) } } }
+                td data-l="取書館" { (h.get::<_, String>(4)) }
+                td { a href=(format!("/my/holds/{}/cancel", h.get::<_, i64>(0))) aria-label=(format!("取消預約「{title}」")) { "取消預約…" } }
             } } }
-        } } }
+        } }
         @if owed > 0 {
             h2 { "未繳費用 " (comma(owed)) " 元" }
             ul { @for f in &fees { li { (FEE_KINDS[f.get::<_, i16>(0) as usize]) " " (f.get::<_, i32>(1)) " 元" @if let Some(t) = f.get::<_, Option<String>>(3) { "，" (t) } @if !f.get::<_, String>(2).is_empty() { "，" (f.get::<_, String>(2)) } "（" (f.get::<_, String>(4)) "）" } } }
@@ -159,7 +160,7 @@ async fn suggest_page(a: &App, me: &Reader, f: &Suggest, msg: Option<Result<&str
             label for="title" { "題名" } input #title name="title" value=(f.title) required maxlength="300"; label for="author" { "作者" } input #author name="author" value=(f.author) maxlength="200";
             label for="number" { "ISBN 或 ISSN（可不填）" } input #number name="number" value=(f.number) maxlength="30"; label for="reason" { "推薦理由（可不填）" } textarea #reason name="reason" rows="3" maxlength="500" { "\n" (f.reason) } button { "送出" }
         }
-        @if !rows.is_empty() { h2 { "我的推薦" } ul { @for r in &rows { li { (r.get::<_, String>(0)) "：" @match r.get::<_, i16>(1) { 1 => { span.yes { "同意採購" } } 2 => { span.no { "這次沒有採購" } } _ => { "審核中" } } @if !r.get::<_, String>(2).is_empty() { "，" (r.get::<_, String>(2)) } } } } }
+        @if !rows.is_empty() { h2 { "我的推薦" } ul { @for r in &rows { li { (r.get::<_, String>(0)) "：" @match r.get::<_, i16>(1) { 1 => { (ui::ok("同意採購")) } 2 => { (ui::plain("circle-x", "這次沒有採購")) } _ => { (ui::plain("clock", "審核中")) } } @if !r.get::<_, String>(2).is_empty() { "，" (r.get::<_, String>(2)) } } } } }
     }))
 }
 pub async fn suggest_form(State(a): S, Extension(me): Me) -> Result<Markup, Fail> {
@@ -179,6 +180,11 @@ pub struct Code {
 pub async fn renew(State(a): S, Extension(me): Me, Form(f): Form<Code>) -> Result<Response, Fail> {
     let r = circ::renew(&a.pool, &me.by, &f.barcode, Some(me.id)).await.map(drop);
     finish(&a, &me, r, "renew").await
+}
+/// 取消後會失去順位，先請讀者確認
+pub async fn ask_cancel(State(a): S, Extension(me): Me, Path(id): Path<i64>) -> Result<Markup, Fail> {
+    let r = a.pool.get().await?.query_opt("SELECT r.title, b.name FROM hold h JOIN record r ON r.id = h.record_id JOIN branch b ON b.id = h.branch_id WHERE h.id = $1 AND h.patron_id = $2", &[&id, &me.id]).await?.ok_or(Fail(StatusCode::NOT_FOUND, "查無此預約，可能已經取消或領取".into()))?;
+    Ok(page(&me, "取消預約", ui::confirm("取消預約", "/my", &[("題名", r.get(0)), ("取書館", r.get(1))], "取消後會失去目前的順位，再預約要重新排隊。", html! { form method="post" action=(format!("/my/holds/{id}/cancel")) { button.danger { "確認取消預約" } } })))
 }
 pub async fn cancel(State(a): S, Extension(me): Me, Path(id): Path<i64>) -> Result<Response, Fail> {
     let r = hold::cancel(&a.pool, &me.by, id, Some(me.id)).await;

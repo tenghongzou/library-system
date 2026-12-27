@@ -1,7 +1,7 @@
 //! 編目館員用的頁面。
 use crate::{
     auth::{AUDIT, Me}, authority, catalog::{self, Edit, Item, STATUS}, circ::CircError, index::Params, marc::{Draft, KINDS, Marc, heading_name, kind_name, normalize_id},
-    text::heading_key, staff::{Branches, User, branches, notice, page}, web::{App, Fail, S, comma, encode, find, lang_name},
+    text::heading_key, ui, staff::{Branches, User, branches, notice, page}, web::{App, Fail, S, comma, encode, find, lang_name},
 };
 use axum::{Extension, Form, extract::{Path, Query, State}, http::StatusCode, response::{IntoResponse, Redirect, Response}};
 use maud::{Markup, html};
@@ -47,7 +47,7 @@ pub async fn home(State(a): S, Extension(me): User, Query(s): Query<Search>) -> 
     let found = if q.is_empty() { None } else { Some(find(&a, &Params { q: q.into(), ..Default::default() }).await?) };
     Ok(page(&me, "編目", html! {
         h1 { "編目" }
-        p { a.button href="/catalog/new" { "新增書目" } " " a.button href="/catalog/external" { "從外館抓書目" } }
+        p { a.button href="/catalog/new" { "新增書目" } }
         form.search action="/catalog" {
             label for="q" { "條碼、書名、作者或 ISBN" }
             div.row { input #q type="search" name="q" value=(q) maxlength="200" autofocus; button { "查詢" } }
@@ -58,7 +58,7 @@ pub async fn home(State(a): S, Extension(me): User, Query(s): Query<Search>) -> 
                 h2 { "共 " (comma(f.total as i64)) " 筆" @if f.total as usize > hits.len() { "，列出前 " (hits.len()) " 筆" } }
                 ul.plainlist { @for h in &hits { li {
                     a href=(format!("/catalog/{}", h.id)) { (h.title) }
-                    p.meta { (h.kind) @if let Some(c) = &h.creator { " · " (c) } @if let Some(y) = h.year { " · " (y) } " · 編號 " (h.id) }
+                    p.meta { (ui::kind_tag(h.kind_no)) @if let Some(c) = &h.creator { " · " (c) } @if let Some(y) = h.year { " · " (y) } " · 編號 " (h.id) }
                 } } }
             }
         }
@@ -97,13 +97,13 @@ fn names(title: &str, field: &str, hint: &str, kinds: &[i16], v: &[(i16, String)
 fn new_page(me: &Me, f: &NewForm, error: Option<&str>, dup: &[(i64, String)]) -> Markup {
     let d = &f.d;
     page(me, "新增書目", html! {
-        p { a href="/catalog" { "回編目" } }
+        p { a href="/catalog" { "回書目" } }
         h1 { "新增書目" }
         p { "填好主要欄位即可建立，其他 MARC 欄位建立後再補。" }
         (notice(error.map(Err)))
         form.narrow method="post" action="/catalog/new" autocomplete="off" {
             @if !dup.is_empty() { div role="alert" {
-                p.no { "這個 ISBN 或 ISSN 可能已有書目。如果是同一版本，請直接在該書目新增館藏：" }
+                p.note.warn { (ui::icon("triangle-alert")) span { "這個 ISBN 或 ISSN 可能已有書目。如果是同一版本，請直接在該書目新增館藏：" } }
                 ul { @for (id, t) in dup { li { a href=(format!("/catalog/{id}")) { (t) } } } }
                 label { input type="checkbox" name="anyway"; " 確認是不同版本，仍要新增" }
             } }
@@ -218,9 +218,8 @@ pub async fn external(State(a): S, Extension(me): User, Query(f): Query<External
         }
     }
     Ok(page(&me, "從外館抓書目", html! {
-        p { a href="/catalog" { "回編目" } }
         h1 { "從外館抓書目" }
-        @if targets.is_empty() { p { "還沒有設定可查詢的外館，請管理員在「外館」頁新增。" } } @else {
+        @if targets.is_empty() { p { "還沒有設定可查詢的外館，請管理員在「外館連線」頁新增。" } } @else {
             form.filter action="/catalog/external" {
                 div { label for="target" { "外館" } select #target name="target" { @for t in &targets { @let id: i16 = t.get(0); option value=(id) selected[id == f.target] { (t.get::<_, String>(1)) } } } }
                 div { label for="field" { "查詢欄位" } select #field name="field" { @for (n, v) in EXTERNAL { option value=(v) selected[v == f.field] { (n) } } } }
@@ -229,16 +228,16 @@ pub async fn external(State(a): S, Extension(me): User, Query(f): Query<External
             }
         }
         @match &found {
-            Some(Err(e)) => p.no role="alert" { "查詢失敗：" (e.to_string()) },
+            Some(Err(e)) => (notice(Some(Err(&format!("查詢失敗：{e}"))))),
             Some(Ok((n, _))) => { p { "共 " (comma(*n)) " 筆" @if *n > rows.len() as i64 { "，列出前 " (rows.len()) " 筆" } } }
             None => {}
         }
         ul.plainlist { @for (m, s, dup) in &rows { li {
             strong { (s.title) }
             p.meta { (kind_name(s.kind as i16)) @if let Some(c) = &s.creator { " · " (c) } @if let Some(y) = s.year { " · " (y) } }
-            @if let Some((id, t)) = dup { p.no { "館內可能已有：" a href=(format!("/catalog/{id}")) { (t) } } }
+            @if let Some((id, t)) = dup { p { (ui::warn("館內可能已有：")) " " a href=(format!("/catalog/{id}")) { (t) } } }
             details { summary { "MARC 欄位" } pre.marcview { (m.to_text()) } }
-            form method="post" action="/catalog/external" { input type="hidden" name="target" value=(f.target); input type="hidden" name="text" value=(m.to_text()); button { "收錄這筆" } }
+            form method="post" action="/catalog/external" { input type="hidden" name="target" value=(f.target); input type="hidden" name="text" value=(m.to_text()); button aria-label=(format!("收錄這筆「{}」", s.title)) { "收錄這筆" } }
         } } }
     }))
 }
@@ -267,7 +266,7 @@ fn item_fields(i: &Item, branches: &Branches) -> Markup {
     html! {
         label for="branch" { "館別" } select #branch name="branch" { @for (id, n) in branches { option value=(id) selected[*id == i.branch] { (n) } } }
         label for="ikind" { "類型（決定能否外借與借期）" } select #ikind name="kind" { (kind_options(i.kind)) }
-        label for="status" { "狀態" } select #status name="status" { @for (n, s) in STATUS.iter().enumerate() { option value=(n) selected[n as i16 == i.status] { (s) } } }
+        label for="status" { "狀態" } select #status name="status" { @for (n, s) in STATUS.iter().enumerate().filter(|(n, _)| *n < 3 || *n as i16 == i.status) { option value=(n) selected[n as i16 == i.status] { (s) } } }
         label for="call_no" { "索書號（與書目分類號相同時留空）" } input #call_no name="call_no" value=(i.call_no) maxlength="100";
     }
 }
@@ -305,7 +304,7 @@ async fn record_page(a: &App, me: &Me, id: i64, v: &View, msg: Msg<'_>, form: Op
         _ => None,
     };
     Ok(page(me, &r.title, html! {
-        p { a href="/catalog" { "回編目" } }
+        p { a href="/catalog" { "回書目" } }
         h1 { (r.title) }
         p.meta { (kind_name(r.kind)) " · 編號 " (id) " · 來源 " (r.source) " " (r.control_no)
             @if !r.deleted { " · " a href=(format!("/record/{id}")) { "公開頁面" } " · " a href=(format!("/catalog/new?parent={id}")) { "新增下層書目" } }
@@ -313,12 +312,12 @@ async fn record_page(a: &App, me: &Me, id: i64, v: &View, msg: Msg<'_>, form: Op
         }
         (notice(msg.or(done)))
         @if r.deleted {
-            p.no { "這筆書目已刪除，讀者查不到。" }
+            p.note.warn { (ui::icon("archive-x")) span { "這筆書目已刪除，讀者查不到。" } }
             form method="post" action=(format!("/catalog/{id}/restore")) { button { "還原書目" } }
             pre.marcview { (text) }
         } @else {
             h2 { "MARC 欄位" }
-            @if v.version.is_some() && form.is_none() { p.no role="status" { "這是舊版內容。按「儲存」後才會取代目前版本。" } }
+            @if v.version.is_some() && form.is_none() { p.note.warn role="status" { (ui::icon("triangle-alert")) span { "這是舊版內容。按「儲存」後才會取代目前版本。" } } }
             form method="post" action=(format!("/catalog/{id}")) {
                 input type="hidden" name="stamp" value=(stamp);
                 label for="text" { "一行一個欄位，例如「245 10 $a書名 /$c作者」。沒有值的指標寫 #，內容中的錢字號寫 {dollar}。" }
@@ -336,7 +335,7 @@ async fn record_page(a: &App, me: &Me, id: i64, v: &View, msg: Msg<'_>, form: Op
         }
         @if !r.deleted && !heads.is_empty() { details open[v.done.as_deref() == Some("created")] {
             summary { "作者與主題的權威" }
-            table { tbody { @for h in &heads { tr {
+            table { thead { tr { th { "書目裡的寫法" } th { "類別" } th { "權威" } } } tbody { @for h in &heads { tr {
                 td { (h.text) } td { (heading_name(h.kind)) }
                 td { @match authority::of(&map, h) {
                     Some(a) => { a href=(format!("/authority/{}", a.id)) { (a.preferred) } }
@@ -349,8 +348,8 @@ async fn record_page(a: &App, me: &Me, id: i64, v: &View, msg: Msg<'_>, form: Op
             div.scroll { table {
                 thead { tr { th { "條碼" } th { "館別" } th { "類型" } th { "索書號" } th { "狀態" } } }
                 tbody { @for i in items.iter().take(50) { tr {
-                    td { a href=(format!("/items/{}", i.get::<_, i64>(0))) { (i.get::<_, String>(1)) } } td { (i.get::<_, String>(2)) } td { (kind_name(i.get(3))) }
-                    td { (i.get::<_, Option<String>>(5).unwrap_or_default()) }
+                    td.id { a href=(format!("/items/{}", i.get::<_, i64>(0))) { (i.get::<_, String>(1)) } } td { (i.get::<_, String>(2)) } td { (kind_name(i.get(3))) }
+                    td { @if let Some(x) = i.get::<_, Option<String>>(5) { span.call { (x) } } }
                     td { (STATUS.get(i.get::<_, i16>(4) as usize).unwrap_or(&"")) @if i.get(6) { "，借出中" } }
                 } } }
             } }
@@ -427,6 +426,7 @@ fn item_from(raw: Vec<(String, String)>) -> ItemForm {
             "kind" => f.i.kind = v.parse().unwrap_or(-1),
             "status" => f.i.status = v.parse().unwrap_or(-1),
             "call_no" => f.i.call_no = v.trim().into(),
+            "reason" => f.i.reason = v,
             _ => {}
         }
     }
@@ -443,16 +443,34 @@ pub async fn add_items(State(a): S, Extension(me): User, Path(id): Path<i64>, Fo
 }
 
 async fn item_page(a: &App, me: &Me, id: i64, form: Option<&Item>, error: Option<&str>) -> Result<Markup, Fail> {
-    let (record, now) = catalog::load_item(&a.pool.get().await?, id, "").await?;
-    let i = form.unwrap_or(&now);
+    let c = a.pool.get().await?;
+    let (record, now) = catalog::load_item(&c, id, "").await?;
+    let r = c.query_one("SELECT r.title, l.patron_id, to_char(l.due_at AT TIME ZONE 'Asia/Taipei', 'YYYY-MM-DD') FROM item i JOIN record r ON r.id = i.record_id LEFT JOIN loan l ON l.item_id = i.id WHERE i.id = $1", &[&id]).await?;
+    drop(c);
+    let (loan, i) = (r.get::<_, Option<i64>>(1), form.unwrap_or(&now));
+    // 遺失與註銷會讓館藏從公開目錄消失，和一般修改分開，並要求原因
+    let retire = |status: i16, name: &str, effect: &str| html! { details open[form.is_some_and(|f| f.status == status && now.status != status)] { summary { "改為" (name) } form.narrow method="post" action=(format!("/items/{id}")) autocomplete="off" {
+        p { (effect) }
+        input type="hidden" name="barcode" value=(now.barcode); input type="hidden" name="branch" value=(now.branch); input type="hidden" name="kind" value=(now.kind); input type="hidden" name="call_no" value=(now.call_no); input type="hidden" name="status" value=(status);
+        label { "原因（會記入稽核）" input name="reason" value=(i.reason) required maxlength="200"; }
+        button.danger { "確認改為" (name) }
+    } } };
     Ok(page(me, &now.barcode, html! {
         p { a href=(format!("/catalog/{record}")) { "回書目" } }
-        h1 { "館藏 " (now.barcode) }
+        h1 { (r.get::<_, String>(0)) }
+        dl { dt { "條碼" } dd.id { (now.barcode) } dt { "狀態" } dd { (STATUS.get(now.status as usize).unwrap_or(&"")) @if let Some(d) = r.get::<_, Option<String>>(2) { "，借出中，" (d) " 到期" } } }
         (notice(error.map(Err)))
         form.narrow method="post" action=(format!("/items/{id}")) autocomplete="off" {
             label for="barcode" { "條碼" } input #barcode name="barcode" value=(i.barcode) required maxlength="40" autocapitalize="none";
-            (item_fields(i, &branches(a).await?))
+            (item_fields(&Item { status: if i.status > 2 { now.status } else { i.status }, ..i.clone() }, &branches(a).await?))
             button { "儲存" }
+        }
+        @match loan {
+            Some(p) => p { "這件借出中，要登記遺失請到" @if me.has(crate::auth::CIRC) { a href=(format!("/patrons/{p}")) { "讀者頁" } } @else { "讀者頁（需要流通權限）" } "辦理，才會結束借閱並計算賠償。" },
+            None => {
+                @if now.status != 3 { (retire(3, "遺失", "讀者會看到「遺失」，不能再借；已保留的預約會退回等候。")) }
+                @if now.status != 4 { (retire(4, "註銷", "這件會從公開目錄消失；已保留的預約會退回等候。")) }
+            }
         }
         @if me.has(AUDIT) { p { a href=(format!("/audit?target={}", encode(&now.barcode))) { "查看這件的操作紀錄" } } }
     }))

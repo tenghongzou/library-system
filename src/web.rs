@@ -1,16 +1,16 @@
 //! 公開查詢網站（OPAC）、流通櫃檯與 JSON API。
-use crate::{acq_page as acq, auth, backup, calendar, authority, authority_page as authp, catalog_page as cat, circ::{self, CircError}, db, eres_page as eres, hold, notice, serial, patron_page as pat, reader_page as reader, index::{Engine, Found, MAX_PAGE, PAGE, Params}, marc::{Heading, Marc, kind_name}, staff::{self, Guard, User}, text::heading_key};
+use crate::{acq_page as acq, auth, backup, calendar, authority, authority_page as authp, catalog_page as cat, circ::{self, CircError}, db, eres_page as eres, hold, notice, serial, patron_page as pat, reader_page as reader, index::{Engine, Found, MAX_PAGE, PAGE, Params}, marc::{Heading, Marc, kind_name}, staff::{self, Guard, User}, text::heading_key, ui};
 use anyhow::{Context, Result};
 use axum::{
     Extension, Json, Router,
-    extract::{Path, Query, State},
+    extract::{Path, Query, Request, State},
     http::{HeaderMap, StatusCode, header},
-    middleware,
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use deadpool_postgres::Pool;
-use maud::{DOCTYPE, Markup, PreEscaped, html};
+use maud::{Markup, PreEscaped, html};
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::sync::Semaphore;
@@ -55,7 +55,7 @@ impl<E: std::fmt::Display> From<E> for Fail {
 }
 impl IntoResponse for Fail {
     fn into_response(self) -> Response {
-        (self.0, page("發生問題", html! { h1 { (self.1) } p { a href="/" { "回首頁" } } })).into_response()
+        (self.0, ui::problem(&self.1)).into_response()
     }
 }
 
@@ -172,7 +172,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/circ/checkout", post(checkout))
         .route("/api/circ/checkin", post(checkin))
         .route("/api/circ/renew", post(renew))
-        .route("/api/circ/patrons/{card}", get(patron)), Some(auth::CIRC), true);
+        .route("/api/circ/patrons/{card}", get(patron))
+        .route("/api/circ/cards/{card}", get(standing)), Some(auth::CIRC), true);
     let names = need(Router::new().route("/api/authority", get(authp::suggest)), Some(auth::CATALOG), true);
     let desk = need(Router::new().route("/desk", get(desk)), Some(auth::CIRC), false);
     let admin = need(Router::new()
@@ -206,7 +207,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/patrons", get(pat::list))
         .route("/patrons/new", get(pat::new_form).post(pat::create))
         .route("/patrons/{id}", get(pat::view).post(pat::save))
-        .route("/patrons/{id}/{what}", post(pat::act))
+        .route("/patrons/{id}/{what}", get(pat::ask).post(pat::act))
         .route("/holds", get(pat::holds)), Some(auth::CIRC), false);
     let rules = need(Router::new()
         .route("/rules", get(pat::rules).post(pat::save_rules))
@@ -220,7 +221,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/my", get(reader::home))
         .route("/my/renew", post(reader::renew))
         .route("/my/hold", get(reader::hold_form).post(reader::place))
-        .route("/my/holds/{id}/cancel", post(reader::cancel))
+        .route("/my/holds/{id}/cancel", get(reader::ask_cancel).post(reader::cancel))
         .route("/my/suggest", get(reader::suggest_form).post(reader::suggest))
         .route("/my/account", get(reader::account).post(reader::change))
         .route("/my/logout", post(reader::logout))
@@ -240,27 +241,58 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/authority/{id}/delete", post(authp::delete)), Some(auth::CATALOG), false);
     let audit = need(Router::new().route("/audit", get(staff::audit)), Some(auth::AUDIT), false);
     let own = need(Router::new().route("/account", get(staff::account).post(staff::change)).route("/account/2fa", get(staff::totp).post(staff::totp_enable)).route("/account/2fa/off", post(staff::totp_disable)).route("/logout", post(staff::logout)), None, false);
-    Router::new()
+    // 公開頁不必登入，但已登入的人要看得到自己的身分
+    let open = Router::new()
         .route("/", get(home))
         .route("/record/{id}", get(record))
         .route("/eresources", get(eres::index))
-        .route("/e/{id}", get(eres::open))
-        .route("/e/title/{id}", get(eres::open_title))
         .route("/my/login", get(reader::login_form).post(reader::login))
         .route("/login/code", post(staff::login_code))
         .route("/login", get(staff::login_form).post(staff::login))
+        .fallback(|| async { Fail(StatusCode::NOT_FOUND, "找不到這個網頁".into()) })
+        .layer(middleware::from_fn_with_state(app.clone(), identify));
+    Router::new()
+        .route("/e/{id}", get(eres::open))
+        .route("/e/title/{id}", get(eres::open_title))
+        .route("/favicon.ico", get(ui::asset))
+        .route("/favicon.svg", get(ui::asset))
+        .route("/apple-touch-icon.png", get(ui::asset))
         .route("/api/search", get(api_search))
         .route("/api/record/{id}/marc", get(raw_marc))
         .route("/healthz", get(health))
-        .merge(api).merge(names).merge(desk).merge(catalog).merge(admin).merge(audit).merge(own).merge(patrons).merge(acq).merge(rules).merge(my)
+        .merge(api).merge(names).merge(desk).merge(catalog).merge(admin).merge(audit).merge(own).merge(patrons).merge(acq).merge(rules).merge(my).merge(open)
         .layer(middleware::from_fn(staff::gate))
         .layer(middleware::map_response(security_headers))
         .with_state(app)
 }
 
+async fn identify(State(a): S, req: Request, next: Next) -> Response {
+    let find = async |h: &HeaderMap| -> Result<bool, CircError> {
+        let mut known = false;
+        if let Some(t) = staff::cookie(h, staff::COOKIE) && let Some(m) = auth::session(&a.pool, t, None).await? {
+            ui::set_staff(Arc::new(m));
+            known = true;
+        }
+        if let Some(t) = staff::cookie(h, reader::COOKIE) && let Some(r) = crate::patron::session(&a.pool, t, None).await? {
+            ui::set_reader(Arc::new(r));
+            known = true;
+        }
+        Ok(known)
+    };
+    let known = match find(req.headers()).await {
+        Ok(k) => k,
+        Err(e) => return Fail::from(e).into_response(),
+    };
+    let mut r = next.run(req).await;
+    if known {
+        r.headers_mut().insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
+    }
+    r
+}
+
 async fn security_headers(mut r: Response) -> Response {
     let h = r.headers_mut();
-    h.insert(header::CONTENT_SECURITY_POLICY, "default-src 'none'; style-src 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'".parse().unwrap());
+    h.insert(header::CONTENT_SECURITY_POLICY, "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'".parse().unwrap());
     h.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
     h.insert(header::REFERRER_POLICY, "same-origin".parse().unwrap());
     r
@@ -307,6 +339,11 @@ async fn patron(State(a): S, Extension(me): User, Path(card): Path<String>) -> R
     circ_reply(circ::patron(&a.pool, &me.by, card.trim()).await)
 }
 
+/// 櫃檯換讀者時顯示的摘要
+async fn standing(State(a): S, Path(card): Path<String>) -> Response {
+    circ_reply(circ::standing(&a.pool, card.trim()).await)
+}
+
 #[derive(Serialize)]
 pub struct Hit {
     pub id: i64,
@@ -319,6 +356,12 @@ pub struct Hit {
     /// 最多數到 100
     items: i64,
     available: bool,
+    /// 其中一個有在架館藏的館
+    branch: Option<String>,
+    #[serde(skip)]
+    pub kind_no: i16,
+    #[serde(skip)]
+    pub lang: Option<String>,
 }
 
 pub async fn count(a: &Arc<App>, p: &Params) -> Result<u64, Fail> {
@@ -337,14 +380,14 @@ pub async fn find(a: &Arc<App>, p: &Params) -> Result<(Arc<Found>, Vec<Hit>), Fa
     let s = c.prepare_cached(
         "SELECT r.id, r.kind, r.title, r.creator, r.year, r.class_no, r.unit_count,
                 (SELECT count(*) FROM (SELECT 1 FROM item i WHERE i.record_id = r.id AND i.status <> 4 LIMIT 100) x),
-                EXISTS (SELECT 1 FROM item i WHERE i.record_id = r.id AND i.status = 0 AND NOT EXISTS (SELECT 1 FROM loan l WHERE l.item_id = i.id) AND NOT EXISTS (SELECT 1 FROM hold h WHERE h.item_id = i.id)), r.marc
+                (SELECT (SELECT name FROM branch b WHERE b.id = i.branch_id) FROM item i WHERE i.record_id = r.id AND i.status = 0 AND NOT EXISTS (SELECT 1 FROM loan l WHERE l.item_id = i.id) AND NOT EXISTS (SELECT 1 FROM hold h WHERE h.item_id = i.id) LIMIT 1), r.marc, r.lang
          FROM unnest($1::bigint[]) WITH ORDINALITY o(id, n) JOIN record r ON r.id = o.id WHERE NOT r.deleted ORDER BY o.n").await?;
     let rows = c.query(&s, &[&found.ids]).await?;
     // 作者一律顯示權威紀錄的首選名稱
     let heads: Vec<_> = rows.iter().map(|r| headings(r.get(9), r.get(3)).into_iter().find(|h| !h.subject)).collect();
     let map = authority::resolve(&**c, heads.iter().flatten().map(|h| (h.kind, heading_key(&h.text))).collect()).await?;
     let hits = rows.iter().zip(heads).map(|(r, h)| Hit {
-        id: r.get(0), kind: kind_name(r.get(1)), title: r.get(2), creator: h.and_then(|h| Some(authority::of(&map, &h)?.preferred.clone())).or(r.get(3)), year: r.get(4), class_no: r.get(5), unit_count: r.get(6), items: r.get(7), available: r.get(8),
+        id: r.get(0), kind: kind_name(r.get(1)), title: r.get(2), creator: h.and_then(|h| Some(authority::of(&map, &h)?.preferred.clone())).or(r.get(3)), year: r.get(4), class_no: r.get(5), unit_count: r.get(6), items: r.get(7), available: r.get::<_, Option<&str>>(8).is_some(), branch: r.get(8), kind_no: r.get(1), lang: r.get(10),
     }).collect();
     Ok((found, hits))
 }
@@ -422,39 +465,20 @@ fn link(p: &Params) -> String {
 }
 
 pub fn page(title: &str, body: Markup) -> Markup {
-    layout(title, html! { a href="/eresources" { "電子資源" } a href="/my" { "我的借閱" } a href="/login" { "館員登入" } }, body)
-}
-
-pub fn layout(title: &str, nav: Markup, body: Markup) -> Markup {
-    html! {
-        (DOCTYPE)
-        html lang="zh-Hant" {
-            head {
-                meta charset="utf-8";
-                meta name="viewport" content="width=device-width, initial-scale=1";
-                title { (title) " · 館藏查詢" }
-                style { (PreEscaped(include_str!("style.css"))) }
-            }
-            body {
-                header { div.wrap { a.brand href="/" { "館藏查詢" } nav { (nav) } } }
-                main.wrap { (body) }
-            }
-        }
-    }
+    ui::public(title, body)
 }
 
 fn search_box(p: &Params) -> Markup {
+    let hidden = |k: &str, v: Option<String>| html! { @if let Some(v) = v { input type="hidden" name=(k) value=(v); } };
     html! {
-        form.search action="/" {
+        form.search action="/" role="search" {
             label for="q" { "書名、作者、主題或 ISBN" }
             div.row {
                 input #q type="search" name="q" value=(p.q) maxlength="200";
                 button { "查詢" }
             }
-            @if let Some(k) = p.kind { input type="hidden" name="kind" value=(k); }
-            @if let Some(l) = &p.lang { input type="hidden" name="lang" value=(l); }
-            @if let Some(a) = p.auth { input type="hidden" name="auth" value=(a); }
-            @if let Some(s) = &p.sort { input type="hidden" name="sort" value=(s); }
+            (hidden("kind", p.kind.map(|x| x.to_string()))) (hidden("lang", p.lang.clone())) (hidden("auth", p.auth.map(|x| x.to_string())))
+            (hidden("from", p.from.map(|x| x.to_string()))) (hidden("to", p.to.map(|x| x.to_string()))) (hidden("sort", p.sort.clone()))
         }
     }
 }
@@ -465,15 +489,14 @@ async fn home(State(a): S, Query(raw): Query<Vec<(String, String)>>) -> Result<M
         let rows = c.query("SELECT kind, records, items, units FROM stat ORDER BY items + units DESC, records DESC", &[]).await?;
         let total: i64 = rows.iter().map(|r| r.get::<_, i64>(2) + r.get::<_, i64>(3)).sum();
         return Ok(page("首頁", html! {
-            h1 { "查詢館藏" }
-            (search_box(&Params::default()))
+            div.hero { h1 { "查詢館藏" } (search_box(&Params::default())) }
             @if !rows.is_empty() {
                 section {
                     h2 { "全館 " (comma(total)) " 件館藏" }
-                    table {
+                    table.kinds {
                         thead { tr { th { "類型" } th.n { "書目" } th.n { "館藏件數" } } }
                         tbody { @for r in &rows { @let k: i16 = r.get(0);
-                            tr { td { a href=(format!("/?kind={k}")) { (kind_name(k)) } } td.n { (comma(r.get(1))) } td.n { (comma(r.get::<_, i64>(2) + r.get::<_, i64>(3))) } }
+                            tr { td { a href=(format!("/?kind={k}")) { (ui::kind_icon(k)) (kind_name(k)) } } td.n { (comma(r.get(1))) } td.n { (comma(r.get::<_, i64>(2) + r.get::<_, i64>(3))) } }
                         } }
                     }
                 }
@@ -492,52 +515,64 @@ async fn home(State(a): S, Query(raw): Query<Vec<(String, String)>>) -> Result<M
     };
     let n_of = |c: u64| comma(if f.approx { round(c) } else { c } as i64);
     let title = if let (Some(x), true) = (&auth, p.q.is_empty()) { x.preferred.clone() } else if p.q.is_empty() { "瀏覽館藏".to_string() } else { p.q.clone() };
+    let mut chips: Vec<(String, String)> = vec![];
+    if let Some(k) = p.kind { chips.push((kind_name(k).into(), first(Params { kind: None, ..p.clone() }))); }
+    if p.auth.is_some() { chips.push((auth.as_ref().map_or("名稱".into(), |x| x.preferred.clone()), first(Params { auth: None, ..p.clone() }))); }
+    if let Some(l) = &p.lang { chips.push((lang_name(l).into(), first(Params { lang: None, ..p.clone() }))); }
+    if p.from.is_some() || p.to.is_some() {
+        let y = |y: Option<i16>| y.map(|y| y.to_string()).unwrap_or_default();
+        chips.push((format!("{}–{} 年", y(p.from), y(p.to)), first(Params { from: None, to: None, ..p.clone() })));
+    }
+    let facets = html! {
+        @if p.kind.is_none() && f.kinds.len() > 1 { h2 { "類型" } ul { @for (k, c) in &f.kinds { li { a href=(first(Params { kind: Some(*k), ..p.clone() })) { (kind_name(*k)) } span { (n_of(*c)) } } } } }
+        @if p.lang.is_none() && f.langs.len() > 1 { h2 { "語言" } ul { @for (l, c) in &f.langs { li { a href=(first(Params { lang: Some(l.clone()), ..p.clone() })) { (lang_name(l)) } span { (n_of(*c)) } } } } }
+        @if p.from.is_none() && p.to.is_none() && f.decades.len() > 1 { h2 { "年代" } ul { @for (d, c) in &f.decades { li { a href=(first(Params { from: Some(*d), to: Some(d + 9), ..p.clone() })) { (d) "–" (d + 9) } span { (n_of(*c)) } } } } }
+    }.into_string();
+    let narrow = !hits.is_empty() && !facets.is_empty();
+    let sort = |now: bool, s: Option<&str>, name: &str| html! { a href=(first(Params { sort: s.map(Into::into), ..p.clone() })) aria-current=[now.then_some("true")] { (name) } };
     Ok(page(&title, html! {
         (search_box(&p))
         div.cols {
-            aside {
-                @if p.kind.is_some() || p.auth.is_some() || p.lang.is_some() || p.from.is_some() || p.to.is_some() {
-                    h2 { "目前篩選" }
-                    ul.on {
-                        @if let Some(k) = p.kind { li { a href=(first(Params { kind: None, ..p.clone() })) { "取消「" (kind_name(k)) "」" } } }
-                        @if p.auth.is_some() { li { a href=(first(Params { auth: None, ..p.clone() })) { "取消「" (auth.as_ref().map_or("名稱", |x| &x.preferred)) "」" } } }
-                        @if let Some(l) = &p.lang { li { a href=(first(Params { lang: None, ..p.clone() })) { "取消「" (lang_name(l)) "」" } } }
-                        @if p.from.is_some() || p.to.is_some() { li { a href=(first(Params { from: None, to: None, ..p.clone() })) { "取消年代" } } }
-                    }
-                }
-                @if p.kind.is_none() && f.kinds.len() > 1 { h2 { "類型" } ul { @for (k, c) in &f.kinds { li { a href=(first(Params { kind: Some(*k), ..p.clone() })) { (kind_name(*k)) } span { (n_of(*c)) } } } } }
-                @if p.lang.is_none() && f.langs.len() > 1 { h2 { "語言" } ul { @for (l, c) in &f.langs { li { a href=(first(Params { lang: Some(l.clone()), ..p.clone() })) { (lang_name(l)) } span { (n_of(*c)) } } } } }
-                @if p.from.is_none() && p.to.is_none() && f.decades.len() > 1 { h2 { "年代" } ul { @for (d, c) in &f.decades { li { a href=(first(Params { from: Some(*d), to: Some(d + 9), ..p.clone() })) { (d) "–" (d + 9) } span { (n_of(*c)) } } } } }
-            }
             section.results {
                 @if let Some(x) = &auth { p { "與「" (x.preferred) "」相關的館藏" @if !x.variants.is_empty() { "。又作：" (x.variants.iter().take(10).map(String::as_str).collect::<Vec<_>>().join("、")) } } }
                 div.bar {
-                    h1 { @if f.approx { "約 " (comma(round(f.total) as i64)) } @else { "共 " (comma(f.total as i64)) } " 筆書目" }
-                    @if !p.q.is_empty() {
-                        @if p.sort.is_some() { a href=(first(Params { sort: None, ..p.clone() })) { "改依相關度排序" } }
-                        @else { a href=(first(Params { sort: Some("new".into()), ..p.clone() })) { "改依年份排序" } }
+                    @if hits.is_empty() { h1 { @if p.q.is_empty() { "沒有符合的館藏" } @else { "找不到「" (p.q) "」" } } }
+                    @else {
+                        h1 { @if f.approx { "約 " (comma(round(f.total) as i64)) } @else { "共 " (comma(f.total as i64)) } " 筆書目" }
+                        @if !p.q.is_empty() { div.sort { span.mut { "排序" } (sort(p.sort.is_none(), None, "相關度")) (sort(p.sort.is_some(), Some("new"), "年份")) } }
                     }
                 }
-                @if hits.is_empty() { p { "找不到符合的館藏。可以減少字詞，或取消篩選再試。" } }
+                @if !chips.is_empty() { div.chips {
+                    @for (name, to) in &chips { a href=(to) aria-label=(format!("取消篩選：{name}")) { (name) (ui::icon("x")) } }
+                    @if chips.len() > 1 { a.clear href=(link(&Params { q: p.q.clone(), sort: p.sort.clone(), ..Default::default() })) { "清除全部條件" } }
+                } }
+                @if hits.is_empty() {
+                    p { @if chips.is_empty() { "可以減少字詞，或換一種寫法再試。" } @else { "目前有篩選條件，取消後可能就查得到。也可以減少字詞再試。" } }
+                    p { "其他找法：" a href=(format!("/eresources?q={}", encode(&p.q))) { "查電子資源" } "、" a href="/my/suggest" { "推薦圖書館購買" } }
+                }
+                @if narrow { a.jump href="#filters" { "依類型、語言、年代篩選" } }
                 ol start=((n - 1) * PAGE + 1) {
                     @for h in &hits { li {
-                        a.title href=(format!("/record/{}", h.id)) { (h.title) }
-                        p.meta { (h.kind) @if let Some(c) = &h.creator { " · " (c) } @if let Some(y) = h.year { " · " (y) } @if let Some(c) = &h.class_no { " · " (c) } }
+                        a.title href=(format!("/record/{}", h.id)) lang=[ui::lang(h.lang.as_deref(), &h.title)] dir="auto" { (h.title) }
+                        p.meta { (ui::kind_tag(h.kind_no)) @if let Some(c) = &h.creator { " · " (c) } @if let Some(y) = h.year { " · " (y) } }
                         p.stock {
                             @if h.items > 0 {
-                                @if h.available { span.yes { "有館藏在架" } } @else { span.no { "目前無在架館藏" } }
-                                " 共 " (if h.items >= 100 { "100 件以上".to_string() } else { format!("{} 件", h.items) })
+                                @if let Some(b) = &h.branch { (ui::ok(format!("在架：{b}{}", if h.items > 1 { "等" } else { "" }))) } @else { (ui::plain("clock", "目前無在架館藏")) }
+                                @if h.items >= 100 { "，共 100 件以上" } @else if h.items > 1 { "，共 " (h.items) " 件" }
+                                @if let Some(c) = &h.class_no { " " span.call { (c) } }
                             }
                             @if h.unit_count > 0 { " 整批館藏 " (comma(h.unit_count)) " 件" }
                         }
                     } }
                 }
-                @if pages > 1 { nav.pages {
+                @if pages > 1 { nav.pages aria-label="分頁" {
                     @if n > 1 { a href=(link(&Params { page: Some(n - 1), ..p.clone() })) { "上一頁" } }
                     span { "第 " (n) " / " (pages) " 頁" }
                     @if n < pages { a href=(link(&Params { page: Some(n + 1), ..p.clone() })) { "下一頁" } }
                 } }
+                @if f.total as usize > MAX_PAGE * PAGE { p.meta { "只列出最前面的 " (comma((MAX_PAGE * PAGE) as i64)) " 筆。請加上關鍵字，或用類型、語言、年代縮小範圍。" } }
             }
+            @if narrow { aside #filters aria-label="篩選條件" { (PreEscaped(facets)) } }
         }
     }))
 }
@@ -551,20 +586,29 @@ struct After {
     child: i64,
 }
 
-async fn record(State(a): S, Path(id): Path<i64>, Query(after): Query<After>, h: HeaderMap) -> Result<Markup, Fail> {
-    // 一般讀者沒有登入 cookie，不會多查資料庫
-    let editor = match staff::cookie(&h, staff::COOKIE) {
-        Some(t) => auth::session(&a.pool, t, None).await?.is_some_and(|m| !m.must_change && m.has(auth::CATALOG)),
-        None => false,
-    };
+/// 原文欄位（880）優先；LC 的紀錄把漢字、阿拉伯文等原文放在那裡
+fn original(m: &Marc, tags: &[&str], subs: &str) -> Option<String> {
+    let linked = m.all(&["880"]).find(|f| f.get('6').is_some_and(|s| tags.iter().any(|t| s.starts_with(t))));
+    let f = linked.or_else(|| m.all(tags).next())?;
+    let s = f.subs.iter().filter(|s| subs.contains(s.0)).map(|s| s.1.trim()).collect::<Vec<_>>().join(" ");
+    Some(crate::marc::trim(&s)).filter(|s| !s.is_empty())
+}
+
+async fn record(State(a): S, Path(id): Path<i64>, Query(after): Query<After>) -> Result<Markup, Fail> {
+    let editor = ui::staff().is_some_and(|m| !m.must_change && !m.must_totp && m.has(auth::CATALOG));
     let c = a.pool.get().await?;
     let s = c.prepare_cached("SELECT r.kind, r.title, r.creator, r.year, r.lang, r.class_no, r.unit_count, r.marc, p.id, p.title FROM record r LEFT JOIN record p ON p.id = r.parent_id WHERE r.id = $1 AND NOT r.deleted").await?;
     let r = c.query_opt(&s, &[&id]).await?.ok_or(Fail(StatusCode::NOT_FOUND, "查無此書目".into()))?;
     let s = c.prepare_cached(
-        "SELECT i.id, i.barcode, b.name, i.status, i.call_no, l.due_at AT TIME ZONE 'Asia/Taipei', EXISTS (SELECT 1 FROM hold h WHERE h.item_id = i.id) FROM item i JOIN branch b ON b.id = i.branch_id LEFT JOIN loan l ON l.item_id = i.id
+        "SELECT i.id, i.barcode, b.name, i.status, i.call_no, l.due_at AT TIME ZONE 'Asia/Taipei', EXISTS (SELECT 1 FROM hold h WHERE h.item_id = i.id), l.due_at < now() FROM item i JOIN branch b ON b.id = i.branch_id LEFT JOIN loan l ON l.item_id = i.id
          WHERE i.record_id = $1 AND i.id > $2 AND i.status <> 4 ORDER BY i.id LIMIT 51").await?;
     let items = c.query(&s, &[&id, &after.item]).await?;
-    let s = c.prepare_cached("SELECT id, title, kind FROM record WHERE parent_id = $1 AND id > $2 AND NOT deleted ORDER BY id LIMIT 51").await?;
+    // 有幾種讀者類型借得走。沒有就不該讓人登入後才被拒絕
+    let s = c.prepare_cached(
+        "SELECT count(*), count(*) FILTER (WHERE EXISTS (SELECT 1 FROM item i JOIN loan_rule u ON u.kind = i.kind AND u.type_id = t.id WHERE i.record_id = $1 AND i.status IN (0, 2))), (SELECT count(*) FROM hold h WHERE h.record_id = $1 AND h.status = 0) FROM patron_type t").await?;
+    let lend = c.query_one(&s, &[&id]).await?;
+    let (types, lendable, waiting): (i64, i64, i64) = (lend.get(0), lend.get(1), lend.get(2));
+    let s = c.prepare_cached("SELECT id, title, kind, lang FROM record WHERE parent_id = $1 AND id > $2 AND NOT deleted ORDER BY id LIMIT 51").await?;
     let kids = c.query(&s, &[&id, &after.child]).await?;
     let title: String = r.get(1);
     let heads = headings(r.get(7), r.get(2));
@@ -587,46 +631,59 @@ async fn record(State(a): S, Path(id): Path<i64>, Query(after): Query<After>, h:
     drop(c);
     let status = acq::public_status(&a, id).await?;
     let (class, m): (Option<String>, _) = (r.get(5), r.get::<_, Option<&[u8]>>(7).and_then(|m| Marc::parse(m).ok()));
+    let part = |tags: &[&str], subs: &str| m.as_ref().and_then(|m| original(m, tags, subs));
+    let published = part(&["264", "260"], "abc");
+    let ids: Vec<&str> = m.iter().flat_map(|m| m.all(&["020", "022"])).filter_map(|f| f.get('a')).take(5).collect();
     Ok(page(&title, html! {
         @if let Some(p) = r.get::<_, Option<i64>>(8) { p { "收錄於 " a href=(format!("/record/{p}")) { (r.get::<_, String>(9)) } } }
-        h1 { (title) }
+        h1 lang=[ui::lang(r.get(4), &title)] dir="auto" { (title) }
         @if editor { p { a href=(format!("/catalog/{id}")) { "編輯這筆書目" } } }
         dl {
-            dt { "類型" } dd { (kind_name(r.get(0))) }
+            dt { "類型" } dd { (ui::kind_tag(r.get(0))) }
             @if !who.is_empty() { dt { "作者" } dd { @for (i, (t, to, _)) in who.iter().enumerate() { @if i > 0 { "；" } a href=(to) { (t) } } } }
-            @if let Some(x) = r.get::<_, Option<i16>>(3) { dt { "年份" } dd { (x) } }
+            @if let Some(x) = part(&["250"], "ab") { dt { "版本" } dd { (x) } }
+            @if let Some(x) = &published { dt { "出版" } dd { (x) } }
+            @else if let Some(x) = r.get::<_, Option<i16>>(3) { dt { "年份" } dd { (x) } }
+            @if let Some(x) = part(&["300"], "abc") { dt { "數量與尺寸" } dd { (x) } }
             @if let Some(x) = r.get::<_, Option<&str>>(4) { dt { "語言" } dd { (lang_name(x)) } }
-            @if let Some(x) = &class { dt { "分類號" } dd { (x) } }
+            @if !ids.is_empty() { dt { "ISBN／ISSN" } dd { (ids.join("、")) } }
+            @if let Some(x) = &class { dt { "分類號" } dd { span.call { (x) } } }
             @if !about.is_empty() { dt { "主題" } dd { @for (t, to, rest) in &about { div { a href=(to) { (t) } @if !rest.is_empty() { " — " (rest) } } } } }
+            @if let Some(x) = part(&["520"], "ab") { dt { "內容說明" } dd { (x) } }
             @if r.get::<_, i64>(6) > 0 { dt { "整批館藏" } dd { (comma(r.get(6))) " 件（未逐件登錄）" } }
         }
         (status)
         @if let Some(m) = &m { (eres::full_text(&a, m).await?) }
         @if !items.is_empty() { section {
             h2 { "館藏" }
-            p { a.button href=(format!("/my/hold?record={id}")) { "預約" } }
-            table {
-                thead { tr { th { "條碼" } th { "館別" } th { "索書號" } th { "狀態" } } }
+            @if lendable == 0 { p { (ui::plain("building-2", "不外借，請到館內閱覽。")) } } @else { p {
+                a.button href=(format!("/my/hold?record={id}")) { "預約" }
+                @if waiting > 0 { " 目前 " (waiting) " 人等候。" } @if lendable < types { " 只開放部分讀者類型外借，登入後可以確認。" }
+            } }
+            table.stack {
+                thead { tr { th { "狀態" } th { "館別" } th { "索書號" } th { "條碼" } } }
                 tbody { @for i in items.iter().take(50) { @let due: Option<chrono::NaiveDateTime> = i.get(5); tr {
-                    td { (i.get::<_, String>(1)) } td { (i.get::<_, String>(2)) }
-                    td { (i.get::<_, Option<String>>(4).or(class.clone()).unwrap_or_default()) }
                     td { @match (due, i.get::<_, i16>(3)) {
-                        (Some(d), _) => { span.no { "借出，" (d.format("%Y-%m-%d")) " 到期" } }
-                        (_, 0) if i.get(6) => { span.no { "預約保留中" } }
-                        (_, 0) => { span.yes { "在架" } } (_, 1) => { "限館內使用" } (_, 2) => { "修復中" } _ => { "遺失" }
+                        (Some(_), _) if i.get::<_, Option<bool>>(7) == Some(true) => { (ui::warn("借出，已逾期未還")) }
+                        (Some(d), _) => { (ui::plain("clock", format!("借出，{} 到期", d.format("%Y-%m-%d")))) }
+                        (_, 0) if i.get(6) => { (ui::plain("bookmark-check", "預約保留中")) }
+                        (_, 0) => { (ui::ok("在架")) } (_, 1) => { (ui::plain("building-2", "限館內使用")) } (_, 2) => { (ui::plain("wrench", "修復中")) } _ => { (ui::plain("circle-question-mark", "遺失")) }
                     } }
+                    td { (i.get::<_, String>(2)) }
+                    td { @if let Some(x) = i.get::<_, Option<String>>(4).or(class.clone()) { span.call { (x) } } }
+                    td data-l="條碼" { span.id.mut { (i.get::<_, String>(1)) } }
                 } } }
             }
             @if items.len() > 50 { p { a href=(format!("?item={}", items[49].get::<_, i64>(0))) { "後 50 件" } } }
         } }
         @if !kids.is_empty() { section {
             h2 { "本全宗的資料" }
-            ul { @for k in kids.iter().take(50) { li { a href=(format!("/record/{}", k.get::<_, i64>(0))) { (k.get::<_, String>(1)) } " " small { (kind_name(k.get(2))) } } } }
+            ul.plainlist { @for k in kids.iter().take(50) { @let t: String = k.get(1); li { a href=(format!("/record/{}", k.get::<_, i64>(0))) lang=[ui::lang(k.get(3), &t)] dir="auto" { (t) } " " small { (kind_name(k.get(2))) } } } }
             @if kids.len() > 50 { p { a href=(format!("?child={}", kids[49].get::<_, i64>(0))) { "後 50 筆" } } }
         } }
         @if let Some(m) = m { details {
             summary { "MARC 原始欄位" }
-            div.scroll { table.marc { tbody { @for f in &m.fields { tr { td { (f.tag) } td { (f.ind) } td {
+            div.scroll { table { thead { tr { th { "欄位" } th { "指標" } th { "內容" } } } tbody { @for f in &m.fields { tr { th.id scope="row" { (f.tag) } td.id { (f.ind) } td {
                 @for (c, v) in &f.subs { @if *c != '\0' { b { "‡" (c) " " } } (v) " " }
             } } } } } }
             p { a href=(format!("/api/record/{id}/marc")) { "下載 ISO 2709" } }
@@ -641,19 +698,27 @@ async fn raw_marc(State(a): S, Path(id): Path<i64>) -> Result<Response, Fail> {
 }
 
 async fn desk(Extension(me): User) -> Markup {
-    staff::page(&me, "流通櫃檯", html! {
-        h1 { "流通櫃檯" }
-        form.narrow #f autocomplete="off" {
-            fieldset { legend { "作業" }
-                label { input type="radio" name="act" value="checkout" checked; " 借書" }
-                label { input type="radio" name="act" value="checkin"; " 還書" }
-                label { input type="radio" name="act" value="renew"; " 續借" }
+    staff::page(&me, "借還書", html! {
+        h1 { "借還書" }
+        div.desk {
+            form #f autocomplete="off" {
+                fieldset.modes { legend.skip { "作業" }
+                    label { input type="radio" name="act" value="checkout" checked; "借書" }
+                    label { input type="radio" name="act" value="checkin"; "還書" }
+                    label { input type="radio" name="act" value="renew"; "續借" }
+                }
+                div #cardrow { label for="card" { "先刷借書證" } input #card autocapitalize="none" autofocus; }
+                div #who hidden { strong {} div {} button.ghost #change type="button" { "換下一位（Esc）" } }
+                label for="barcode" { "館藏條碼" } input #barcode autocapitalize="none";
+                p.narrow { button { "送出" } }
             }
-            div #cardrow { label for="card" { "借書證號" } input #card; }
-            label for="barcode" { "條碼" } input #barcode required;
-            button { "送出" }
+            section {
+                div #latest { p { "刷條碼後，結果會顯示在這裡。" } }
+                p.skip #ok role="status" {} p.skip #bad role="alert" {}
+                h2 { "本次紀錄" } ol #log aria-label="本次紀錄" {}
+            }
         }
-        section { h2 { "本次紀錄" } ol #log reversed aria-live="polite" {} }
+        div #icons { @for i in ["circle-check", "circle-x", "triangle-alert", "bookmark-check", "truck"] { span data-i=(i) { (ui::icon(i)) } } }
         script { (PreEscaped(include_str!("desk.js"))) }
     })
 }

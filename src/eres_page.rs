@@ -1,7 +1,7 @@
 //! 電子資源的公開頁、連線與管理頁。
 use crate::{
-    acq_page::{Done, F, Msg, date, vendor_select, vendors_of}, auth::{self, Me}, catalog_page::user_error, circ::CircError, eres::{self, LIVE, Resource}, marc::{Marc, normalize_id}, patron, reader_page,
-    staff::{self, Ip, User, cookie, notice, page}, text::heading_key, web::{App, Fail, S, comma, encode, page as public},
+    acq_page::{F, Msg, date, vendor_select, vendors_of}, auth::{self, Me}, catalog_page::user_error, circ::CircError, eres::{self, LIVE, Resource}, marc::{Marc, normalize_id}, patron, reader_page,
+    staff::{self, Ip, User, cookie, notice, page}, text::heading_key, ui, web::{App, Fail, S, comma, encode, page as public},
 };
 use axum::{Extension, Form, extract::{Multipart, Path, Query, State}, http::{HeaderMap, StatusCode, header}, response::{IntoResponse, Redirect, Response}};
 use chrono::{Days, NaiveDate};
@@ -24,14 +24,14 @@ pub async fn index(State(a): S, Query(s): Query<Search>) -> Result<Markup, Fail>
     };
     Ok(public("電子資源", html! {
         h1 { "電子資源" }
-        form.search action="/eresources" { label for="q" { "電子期刊或電子書：名稱開頭，或 ISSN、ISBN" } div.row { input #q type="search" name="q" value=(s.q) maxlength="200"; button { "查詢" } } }
+        form.search action="/eresources" role="search" { label for="q" { "電子期刊或電子書：名稱開頭，或 ISSN、ISBN" } div.row { input #q type="search" name="q" value=(s.q) maxlength="200"; button { "查詢" } } }
         @if !key.is_empty() {
             @if found.is_empty() { p { "找不到這個開頭的刊物。" } } @else { ul.plainlist { @for r in &found { li { a.title href=(format!("/e/title/{}", r.get::<_, i64>(0))) { (r.get::<_, String>(1)) } p.meta { (r.get::<_, String>(3)) @if !r.get::<_, String>(2).is_empty() { " · " (r.get::<_, String>(2)) } } } } } }
             @if found.len() == 100 { p { "只列出前 100 筆，請多輸入幾個字。" } }
         }
         h2 { "資料庫" }
         @if list.is_empty() { p { "目前沒有電子資源。" } }
-        ul.plainlist { @for r in &list { li { a.title href=(format!("/e/{}", r.get::<_, i32>(0))) { (r.get::<_, String>(1)) } p.meta { (r.get::<_, String>(2)) @if r.get(3) { " · 需登入" } @if let Some(n) = r.get::<_, Option<i32>>(4) { " · 同時限 " (n) " 人" } } } } }
+        ul.plainlist { @for r in &list { li { a.title href=(format!("/e/{}", r.get::<_, i32>(0))) { (r.get::<_, String>(1)) } p.meta { (r.get::<_, String>(2)) @if r.get(3) { " · " (ui::plain("lock", "需登入")) } @if let Some(n) = r.get::<_, Option<i32>>(4) { " · 同時限 " (n) " 人" } } } } }
     }))
 }
 
@@ -81,17 +81,19 @@ pub async fn full_text(a: &App, m: &Marc) -> Result<Markup, Fail> {
 
 // ---- 管理 ----
 
-pub async fn list(State(a): S, Extension(me): User, Query(d): Query<Done>) -> Result<Markup, Fail> {
-    let rows = a.pool.get().await?.query("SELECT e.id, e.name, coalesce(v.name, ''), e.ends_on, e.public, (SELECT count(*) FROM eholding h WHERE h.resource_id = e.id), (SELECT coalesce(sum(n), 0)::bigint FROM eusage u WHERE u.resource_id = e.id AND month > now() - interval '12 months') FROM eresource e LEFT JOIN vendor v ON v.id = e.vendor_id ORDER BY e.ends_on NULLS LAST, e.name", &[]).await?;
+pub async fn list(State(a): S, Extension(me): User, Query(d): Query<HashMap<String, String>>) -> Result<Markup, Fail> {
+    let d = F(d);
+    let ending = d.on("ending");
+    let rows = a.pool.get().await?.query("SELECT e.id, e.name, coalesce(v.name, ''), e.ends_on, e.public, (SELECT count(*) FROM eholding h WHERE h.resource_id = e.id), (SELECT coalesce(sum(n), 0)::bigint FROM eusage u WHERE u.resource_id = e.id AND month > now() - interval '12 months') FROM eresource e LEFT JOIN vendor v ON v.id = e.vendor_id WHERE NOT $1 OR e.ends_on BETWEEN (now() AT TIME ZONE 'Asia/Taipei')::date AND (now() AT TIME ZONE 'Asia/Taipei')::date + 60 ORDER BY e.ends_on NULLS LAST, e.name", &[&ending]).await?;
     let today = crate::marc::taipei_now().date_naive();
     Ok(page(&me, "電子資源", html! {
-        p { a href="/acq" { "回採訪" } } h1 { "電子資源" } (notice(d.msg()))
+        h1 { "電子資源" } (notice(if d.on("done") { Some(Ok("已完成。")) } else { None })) @if ending { p { "只列出 60 天內到期的電子資源。" a href="/eres" { "看全部" } } }
         p { a.button href="/eres/new" { "新增電子資源" } }
         @if !rows.is_empty() { div.scroll { table {
             thead { tr { th { "名稱" } th { "廠商" } th { "授權到期" } th.n { "收錄刊物" } th.n { "近一年連線" } } }
             tbody { @for r in &rows { @let e: Option<NaiveDate> = r.get(3); tr {
                 td { a href=(format!("/eres/{}", r.get::<_, i32>(0))) { (r.get::<_, String>(1)) } @if !r.get::<_, bool>(4) { " " small { "未公開" } } } td { (r.get::<_, String>(2)) }
-                td.time { @match e { Some(d) if d < today => { span.no { (d) " 已過期" } } Some(d) if d < today + Days::new(60) => { span.no { (d) " 即將到期" } } d => { (date(d)) } } } td.n { (comma(r.get(5))) } td.n { (comma(r.get(6))) }
+                td.time { @match e { Some(d) if d < today => { (ui::bad(format!("{d} 已過期"))) } Some(d) if d < today + Days::new(60) => { (ui::warn(format!("{d} 即將到期"))) } d => { (date(d)) } } } td.n { (comma(r.get(5))) } td.n { (comma(r.get(6))) }
             } } }
         } } }
     }))
@@ -129,7 +131,7 @@ async fn form_page(a: &App, me: &Me, id: Option<i32>, f: Option<&F>, msg: Msg<'_
             h2 { "收錄的期刊與書 " (comma(n)) " 筆" }
             p { "上傳廠商提供的 KBART 清單（Tab 分隔、UTF-8），會取代目前的清單。讀者就能依刊名或 ISSN 找到全文。" }
             form.narrow method="post" action=(format!("/eres/{id}/list")) enctype="multipart/form-data" { label for="file" { "KBART 檔案" } input #file type="file" name="file" accept=".txt,.tsv" required; button { "上傳並取代" } }
-            @if !usage.is_empty() { h2 { "每月連線次數" } table { tbody { @for u in &usage { tr { td { (u.get::<_, String>(0)) } td.n { (comma(u.get(1))) } } } } } }
+            @if !usage.is_empty() { h2 { "每月連線次數" } table { thead { tr { th { "月份" } th.n { "次數" } } } tbody { @for u in &usage { tr { td { (u.get::<_, String>(0)) } td.n { (comma(u.get(1))) } } } } } }
             details { summary { "刪除" } p { "會一併刪除期刊清單與連線統計，無法還原。只是停用的話，取消勾選「公開顯示」即可。" } form method="post" action=(format!("/eres/{id}/delete")) { button.danger { "刪除電子資源" } } }
         }
     }))

@@ -1,5 +1,5 @@
 //! 館員用的頁面：登入、改密碼、帳號管理、稽核查詢，以及檢查登入與權限的中介層。
-use crate::{auth::{self, ACQ, ACTIONS, ADMIN, AUDIT, Account, CATALOG, CIRC, Me, ROLES}, circ::CircError, web::{App, Fail, S, encode, layout}};
+use crate::{auth::{self, ACQ, ACTIONS, ADMIN, AUDIT, Account, CATALOG, CIRC, Me, ROLES}, circ::CircError, ui, web::{App, Fail, S, encode, page as public}};
 use axum::{
     Extension, Form, Json,
     extract::{ConnectInfo, Path, Query, Request, State},
@@ -49,7 +49,8 @@ pub async fn gate(mut req: Request, next: Next) -> Response {
     let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
     let ip = Ip(client_ip(peer, req.headers()));
     req.extensions_mut().insert(ip);
-    next.run(req).await
+    let path = req.uri().path().to_string();
+    ui::scope(&path, next.run(req)).await
 }
 
 pub fn cookie<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -78,6 +79,8 @@ pub async fn guard(State(g): State<Guard>, Extension(ip): Extension<Ip>, mut req
         None => None,
     };
     let Some(me) = me else { return refuse(StatusCode::UNAUTHORIZED, "尚未登入或登入已逾時，請重新登入", Some("/login")) };
+    let me = Arc::new(me);
+    ui::set_staff(me.clone());
     if let Some(role) = g.role {
         if me.must_change {
             return refuse(StatusCode::FORBIDDEN, "請先更改臨時密碼", Some("/account"));
@@ -94,7 +97,7 @@ pub async fn guard(State(g): State<Guard>, Extension(ip): Extension<Ip>, mut req
             };
         }
     }
-    req.extensions_mut().insert(Arc::new(me));
+    req.extensions_mut().insert(me);
     let mut r = next.run(req).await;
     // 登出後按上一頁不應再看到讀者或帳號資料
     r.headers_mut().insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
@@ -104,29 +107,25 @@ pub async fn guard(State(g): State<Guard>, Extension(ip): Extension<Ip>, mut req
 pub type User = Extension<Arc<Me>>;
 
 pub fn page(me: &Me, title: &str, body: Markup) -> Markup {
-    layout(title, html! {
-        @if !me.must_change && !me.must_totp {
-            @if me.has(CIRC) { a href="/desk" { "流通櫃檯" } a href="/patrons" { "讀者" } a href="/holds" { "預約" } }
-            @if me.has(CATALOG) { a href="/catalog" { "編目" } a href="/authority" { "權威" } }
-            @if me.has(ACQ) { a href="/acq" { "採訪" } }
-            @if me.has(ADMIN) { a href="/staff" { "館員帳號" } a href="/rules" { "規則" } a href="/terminals" { "自助機" } a href="/targets" { "外館" } a href="/calendar" { "休館" } a href="/backup" { "備份" } }
-            @if me.has(AUDIT) { a href="/audit" { "稽核紀錄" } }
-        }
-        a href="/account" { (me.name) }
-        form method="post" action="/logout" { button.plain { "登出" } }
-    }, body)
+    ui::staff_page(me, title, body)
 }
 
 fn start(me: &Me) -> &'static str {
     if me.must_change { "/account" } else if me.must_totp { "/account/2fa" } else if me.has(CIRC) { "/desk" } else if me.has(CATALOG) { "/catalog" } else if me.has(ACQ) { "/acq" } else if me.has(ADMIN) { "/staff" } else if me.has(AUDIT) { "/audit" } else { "/account" }
 }
 
+/// 登入這類短表單的錯誤。游標留在第一個欄位，欄位以 aria-describedby 指到這裡
+pub fn field_error(error: Option<&str>) -> Markup {
+    html! { @if let Some(e) = error { p.note.no #err role="alert" { (ui::icon("circle-x")) span { (e) } } } }
+}
+
 fn login_page(error: Option<&str>) -> Markup {
-    layout("館員登入", html! {}, html! {
+    let bad = error.is_some().then_some("true");
+    public("館員登入", html! {
         h1 { "館員登入" }
         form.narrow method="post" action="/login" {
-            @if let Some(e) = error { p.no role="alert" { (e) } }
-            label for="username" { "帳號" } input #username name="username" required autofocus autocomplete="username" autocapitalize="none";
+            (field_error(error))
+            label for="username" { "帳號" } input #username name="username" required autofocus aria-invalid=[bad] aria-describedby=[error.map(|_| "err")] autocomplete="username" autocapitalize="none";
             label for="password" { "密碼" } input #password type="password" name="password" required autocomplete="current-password";
             button { "登入" }
         }
@@ -151,11 +150,11 @@ pub async fn login_form(State(a): S, Extension(ip): Extension<Ip>, Query(q): Que
 }
 
 fn code_page(error: Option<&str>) -> Markup {
-    layout("兩步驟驗證", html! {}, html! {
+    public("兩步驟驗證", html! {
         h1 { "兩步驟驗證" }
         form.narrow method="post" action="/login/code" {
-            (notice(error.map(Err)))
-            label for="code" { "驗證器 App 顯示的 6 位數" } input #code name="code" required autofocus autocomplete="one-time-code" inputmode="numeric" maxlength="30";
+            (field_error(error))
+            label for="code" { "驗證器 App 顯示的 6 位數" } input #code name="code" required autofocus aria-invalid=[error.map(|_| "true")] aria-describedby=[error.map(|_| "err")] autocomplete="one-time-code" inputmode="numeric" maxlength="30";
             p.meta { "手機不在身邊時，可以輸入一組還原碼。" }
             button { "登入" }
         }
@@ -184,7 +183,7 @@ async fn totp_page(a: &App, me: &Me, error: Option<&str>) -> Result<Markup, Fail
         let left: i64 = a.pool.get().await?.query_one("SELECT count(*) FROM staff_recovery WHERE staff_id = $1", &[&me.id]).await?.get(0);
         return Ok(page(me, "兩步驟驗證", html! {
             p { a href="/account" { "回我的帳號" } } h1 { "兩步驟驗證" } (notice(error.map(Err)))
-            p.yes { "已啟用。還有 " (left) " 組還原碼可用。" }
+            p { (ui::ok(format!("已啟用。還有 {left} 組還原碼可用。"))) }
             @if required { p { "館方要求所有館員啟用，不能自行關閉。換手機時請管理員協助解除，再重新設定。" } } @else {
                 form.narrow method="post" action="/account/2fa/off" { label for="password" { "輸入密碼以關閉（換手機時也用這個方式重新設定）" } input #password type="password" name="password" required autocomplete="current-password"; button.danger { "關閉兩步驟驗證" } }
             }
@@ -194,7 +193,7 @@ async fn totp_page(a: &App, me: &Me, error: Option<&str>) -> Result<Markup, Fail
     let text = crate::totp::base32(&key);
     Ok(page(me, "兩步驟驗證", html! {
         p { a href="/account" { "回我的帳號" } } h1 { "啟用兩步驟驗證" }
-        @if me.must_totp { p.no { "館方要求所有館員啟用後才能使用系統。" } }
+        @if me.must_totp { p { (ui::warn("館方要求所有館員啟用後才能使用系統。")) } }
         (notice(error.map(Err)))
         ol { li { "在手機安裝驗證器 App，例如 Google Authenticator 或 Microsoft Authenticator。" } li { "用 App 掃描下方圖碼，或手動輸入金鑰。" } li { "輸入 App 顯示的 6 位數完成設定。" } }
         div.qr { (maud::PreEscaped(crate::totp::qr(&me.username, &key)?)) }
@@ -272,7 +271,7 @@ fn account_page(me: &Me, msg: Option<Result<&str, &str>>) -> Markup {
     page(me, "我的帳號", html! {
         h1 { (me.name) }
         dl { dt { "帳號" } dd { (me.username) } dt { "館別" } dd { (me.branch) } dt { "權限" } dd { (auth::role_names(&me.roles)) } }
-        @if !me.must_change { p { a href="/account/2fa" { "兩步驟驗證" } "：" @if me.totp { span.yes { "已啟用" } } @else { "未啟用" } } }
+        @if !me.must_change { p { a href="/account/2fa" { "兩步驟驗證" } "：" @if me.totp { (ui::ok("已啟用")) } @else { "未啟用" } } }
         h2 { "更改密碼" }
         @if me.must_change { p { "你目前使用臨時密碼，更改後才能開始使用。" } }
         (notice(msg))
@@ -286,9 +285,7 @@ fn account_page(me: &Me, msg: Option<Result<&str, &str>>) -> Markup {
     })
 }
 
-pub fn notice(msg: Option<Result<&str, &str>>) -> Markup {
-    html! { @match msg { Some(Ok(m)) => p.yes role="status" { (m) }, Some(Err(m)) => p.no role="alert" { (m) }, None => {} } }
-}
+pub use ui::notice;
 
 pub async fn account(Extension(me): User) -> Markup {
     account_page(&me, None)
@@ -354,7 +351,7 @@ async fn list_page(a: &App, me: &Me, form: &Account, msg: Option<Result<&str, &s
             tbody { @for r in &rows { tr {
                 td { a href=(format!("/staff/{}", r.get::<_, i64>(0))) { (r.get::<_, String>(1)) } } td { (r.get::<_, String>(2)) } td { (r.get::<_, String>(3)) }
                 td { (auth::role_names(&r.get::<_, Vec<String>>(4))) }
-                td { @if r.get(5) { span.no { "停用" } } @else if r.get::<_, Option<bool>>(6) == Some(true) { span.no { "暫時鎖定" } } @else if r.get(7) { "尚未更改臨時密碼" } @else { "使用中" } @if r.get(8) { " " small { "兩步驟驗證" } } }
+                td { @if r.get(5) { (ui::plain("ban", "停用")) } @else if r.get::<_, Option<bool>>(6) == Some(true) { (ui::warn("暫時鎖定")) } @else if r.get(7) { "尚未更改臨時密碼" } @else { "使用中" } @if r.get(8) { " " small { "兩步驟驗證" } } }
             } } }
         } }
         form method="post" action="/staff/require-totp" { label { input type="checkbox" name="on" checked[required]; " 要求所有館員啟用兩步驟驗證" } button.plain { "儲存" } }
@@ -404,10 +401,11 @@ async fn edit_page(a: &App, me: &Me, id: i64, form: Option<&Account>, msg: Optio
             label { input type="checkbox" name="disabled" checked[f.disabled]; " 停用帳號（立即登出）" }
             button { "儲存" }
         }
-        h2 { "重設密碼" }
-        p { "忘記密碼或帳號被鎖定時使用。會產生新的臨時密碼，並登出此帳號的所有裝置。" }
-        form method="post" action=(format!("/staff/{id}/reset")) { button { "重設密碼" } }
-        @if r.get(5) { h2 { "兩步驟驗證" } p { "本人遺失手機又沒有還原碼時使用。請先確認身分。" } form method="post" action=(format!("/staff/{id}/totp-off")) { button { "解除兩步驟驗證" } } }
+        details { summary { "重設密碼" }
+            p { "忘記密碼或帳號被鎖定時使用。會產生新的臨時密碼，並立即登出此帳號的所有裝置。" }
+            form method="post" action=(format!("/staff/{id}/reset")) { button.danger { "重設密碼並登出對方" } }
+        }
+        @if r.get(5) { details { summary { "解除兩步驟驗證" } p { "本人遺失手機又沒有還原碼時使用。請先確認身分。" } form method="post" action=(format!("/staff/{id}/totp-off")) { button.danger { "解除兩步驟驗證" } } } }
         @if me.has(AUDIT) { p { a href=(format!("/audit?staff={}", encode(&now.username))) { "查看此帳號的操作紀錄" } } }
     }))
 }
@@ -468,12 +466,12 @@ pub async fn audit(State(a): S, Extension(me): User, Query(f): Query<Filter>) ->
             button { "查詢" }
         }
         @if rows.is_empty() { p { "沒有符合的紀錄。" } } @else {
-            div.scroll { table {
+            div.scroll tabindex="0" role="region" aria-label="紀錄" { table {
                 thead { tr { th { "時間" } th { "館員" } th { "動作" } th { "對象" } th { "內容" } th { "來源位址" } } }
                 tbody { @for r in rows.iter().take(50) { @let act: &str = r.get(4); tr {
                     td.time { (r.get::<_, chrono::NaiveDateTime>(1).format("%Y-%m-%d %H:%M:%S")) }
                     td { (r.get::<_, Option<String>>(2).or(r.get(7)).unwrap_or_else(|| match act { "login_fail" => "—", "hold_expire" => "系統", _ => "主機指令" }.into())) }
-                    td { (name(act)) } td { (r.get::<_, String>(5)) } td { (r.get::<_, String>(6)) } td { (r.get::<_, Option<String>>(3).unwrap_or_default()) }
+                    td { (name(act)) } td.id { (r.get::<_, String>(5)) } td { (r.get::<_, String>(6)) } td { (r.get::<_, Option<String>>(3).unwrap_or_default()) }
                 } } }
             } }
             @if rows.len() > 50 { p { a href=(format!("/audit?staff={}&action={}&target={}&before={}", encode(&f.staff), encode(&f.action), encode(&f.target), rows[49].get::<_, i64>(0))) { "更早的 50 筆" } } }
@@ -519,7 +517,7 @@ mod tests {
         // 條碼、帳號都不存在，因此通過權限檢查的請求不會真的改到資料
         let routes = [
             ("GET", "/desk", CIRC, ""), ("POST", "/api/circ/checkout", CIRC, r#"{"card":"-","barcode":"-"}"#), ("POST", "/api/circ/checkin", CIRC, r#"{"barcode":"-"}"#),
-            ("POST", "/api/circ/renew", CIRC, r#"{"barcode":"-"}"#), ("GET", "/api/circ/patrons/-", CIRC, ""),
+            ("POST", "/api/circ/renew", CIRC, r#"{"barcode":"-"}"#), ("GET", "/api/circ/patrons/-", CIRC, ""), ("GET", "/api/circ/cards/-", CIRC, ""), ("GET", "/patrons/1/lost?barcode=-", CIRC, ""), ("GET", "/patrons/1/unhold?hold=9", CIRC, ""),
             ("GET", "/staff", ADMIN, ""), ("POST", "/staff", ADMIN, "username=!"), ("GET", "/staff/999", ADMIN, ""), ("POST", "/staff/999", ADMIN, "name=x&branch=1"), ("POST", "/staff/999/reset", ADMIN, ""),
             ("GET", "/audit", AUDIT, ""),
             ("GET", "/patrons", CIRC, ""), ("GET", "/patrons/new", CIRC, ""), ("POST", "/patrons/new", CIRC, "card="), ("GET", "/patrons/1", CIRC, ""), ("POST", "/patrons/1", CIRC, "card="), ("POST", "/patrons/1/settle", CIRC, "amount=x"), ("POST", "/patrons/999/reset", CIRC, ""), ("GET", "/holds", CIRC, ""),

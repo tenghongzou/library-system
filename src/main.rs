@@ -14,6 +14,7 @@ mod db;
 mod eres;
 mod eres_page;
 mod hold;
+mod icons;
 mod import;
 mod index;
 mod marc;
@@ -26,6 +27,7 @@ mod sip;
 mod staff;
 mod text;
 mod totp;
+mod ui;
 mod web;
 mod z3950;
 

@@ -258,6 +258,8 @@ pub struct Item {
     pub kind: i16,
     pub status: i16,
     pub call_no: String,
+    /// 改為遺失或註銷的原因，只寫進稽核
+    pub reason: String,
 }
 
 fn check_item(i: &Item) -> Res<()> {
@@ -312,7 +314,7 @@ pub async fn insert_items(tx: &Transaction<'_>, by: &By, record: i64, i: &Item, 
 /// 回傳所屬書目與目前內容
 pub async fn load_item(c: &impl GenericClient, id: i64, lock: &str) -> Res<(i64, Item)> {
     let r = c.query_opt(&format!("SELECT record_id, barcode, branch_id, kind, status, call_no FROM item WHERE id = $1 {lock}"), &[&id]).await?.ok_or(NotFound("查無此館藏"))?;
-    Ok((r.get(0), Item { barcode: r.get(1), branch: r.get(2), kind: r.get(3), status: r.get(4), call_no: r.get::<_, Option<String>>(5).unwrap_or_default() }))
+    Ok((r.get(0), Item { barcode: r.get(1), branch: r.get(2), kind: r.get(3), status: r.get(4), call_no: r.get::<_, Option<String>>(5).unwrap_or_default(), reason: String::new() }))
 }
 
 pub async fn edit_item(pool: &Pool, by: &By, id: i64, i: &Item) -> Res<i64> {
@@ -325,7 +327,7 @@ pub async fn edit_item(pool: &Pool, by: &By, id: i64, i: &Item) -> Res<i64> {
     let names = |x: i16| STATUS[x as usize].to_string();
     let branch = tx.query_one("SELECT (SELECT name FROM branch WHERE id = $1), (SELECT name FROM branch WHERE id = $2)", &[&old.branch, &i.branch]).await?;
     let to = branch.get::<_, Option<String>>(1).ok_or(Denied("請選擇館別"))?;
-    let diff: Vec<_> = [
+    let mut diff: Vec<_> = [
         ("條碼", old.barcode.clone(), i.barcode.clone()),
         ("館別", branch.get(0), to),
         ("類型", kind_name(old.kind).into(), kind_name(i.kind).into()),
@@ -335,8 +337,16 @@ pub async fn edit_item(pool: &Pool, by: &By, id: i64, i: &Item) -> Res<i64> {
     if diff.is_empty() {
         return Ok(record);
     }
-    if i.status == 4 && tx.query_opt("SELECT 1 FROM loan WHERE item_id = $1", &[&id]).await?.is_some() {
-        return Err(Denied("這件還在借出中，請先辦理還書再註銷"));
+    if i.status > 2 && i.status != old.status {
+        // 借出中直接改狀態，借閱會一直掛在讀者名下，也不會產生賠償
+        if tx.query_opt("SELECT 1 FROM loan WHERE item_id = $1", &[&id]).await?.is_some() {
+            return Err(Denied("這件還在借出中，請先還書，或到讀者頁登記遺失"));
+        }
+        let why = i.reason.trim();
+        if why.is_empty() || why.chars().count() > 200 {
+            return Err(Denied("請填寫遺失或註銷的原因（200 字以內）"));
+        }
+        diff.push(format!("原因：{why}"));
     }
     if old.status == 4 && i.status != 4 && load(&tx, record, "FOR SHARE").await?.deleted {
         return Err(Denied("所屬書目已刪除，請先還原書目"));
@@ -376,7 +386,7 @@ mod tests {
         assert_eq!(n("record_version").await, 0, "沒改內容就不留版本");
 
         // 改成手稿：館藏的類型要跟著改，才會套用不外借規則
-        let item = Item { barcode: String::new(), branch: 2, kind: 1, status: 0, call_no: "".into() };
+        let item = Item { barcode: String::new(), branch: 2, kind: 1, status: 0, call_no: "".into(), reason: String::new() };
         assert_eq!(add_items(&p, &by, id, &item, &["N1".into(), "N2".into()]).await.unwrap(), 2);
         e.text = e.text.replace("nam a", "ntm a").replace("臺灣通史", "臺灣通史稿");
         save(&p, &by, id, &e).await.unwrap();
@@ -403,7 +413,7 @@ mod tests {
         assert_eq!(set_deleted(&p, &by, id, true).await.unwrap_err(), Denied("還有未註銷的館藏，不能刪除書目"));
         for b in ["N1", "N2"] {
             let i: i64 = c.query_one("SELECT id FROM item WHERE barcode = $1", &[&b]).await.unwrap().get(0);
-            edit_item(&p, &by, i, &Item { barcode: b.into(), status: 4, ..item.clone() }).await.unwrap();
+            edit_item(&p, &by, i, &Item { barcode: b.into(), status: 4, reason: "破損".into(), ..item.clone() }).await.unwrap();
         }
         assert_eq!(set_deleted(&p, &by, id, true).await.unwrap_err(), Denied("還有下層書目，不能刪除"));
         set_deleted(&p, &by, child, true).await.unwrap();
@@ -450,7 +460,7 @@ mod tests {
     #[tokio::test]
     async fn 館藏條碼與狀態() {
         let p = setup("items").await;
-        let (by, i) = (By::default(), Item { barcode: "B1".into(), branch: 1, kind: 1, status: 0, call_no: "857".into() });
+        let (by, i) = (By::default(), Item { barcode: "B1".into(), branch: 1, kind: 1, status: 0, call_no: "857".into(), reason: String::new() });
         for bad in [vec![], vec!["A 1"], vec!["條碼"], vec!["Z1", "Z1"], vec!["Z1", "B1"]] {
             let bad: Vec<String> = bad.into_iter().map(String::from).collect();
             assert!(add_items(&p, &by, 1, &i, &bad).await.is_err(), "{bad:?}");
@@ -461,7 +471,9 @@ mod tests {
         let id: i64 = c.query_one("SELECT id FROM item WHERE barcode = 'B1'", &[]).await.unwrap().get(0);
         assert_eq!(edit_item(&p, &by, id, &Item { barcode: "B2".into(), ..i.clone() }).await.unwrap_err(), Denied("這個條碼已經有人使用"));
         circ::checkout(&p, &by, "P1", "B1").await.unwrap();
-        assert_eq!(edit_item(&p, &by, id, &Item { status: 4, ..i.clone() }).await.unwrap_err(), Denied("這件還在借出中，請先辦理還書再註銷"));
+        for status in [3, 4] {
+            assert_eq!(edit_item(&p, &by, id, &Item { status, reason: "x".into(), ..i.clone() }).await.unwrap_err(), Denied("這件還在借出中，請先還書，或到讀者頁登記遺失"));
+        }
         circ::checkin(&p, &by, "B1").await.unwrap();
         edit_item(&p, &by, id, &Item { status: 2, branch: 3, ..i.clone() }).await.unwrap();
         let d = c.query_one("SELECT target, detail FROM audit WHERE action = 'item_edit'", &[]).await.unwrap();
@@ -481,7 +493,7 @@ mod tests {
         let (c, by) = (p.get().await.unwrap(), By::default());
         let q = c.query("SELECT id FROM record WHERE source = 'x' ORDER BY control_no", &[]).await.unwrap();
         let (a, b): (i64, i64) = (q[0].get(0), q[1].get(0));
-        let i = Item { barcode: String::new(), branch: 1, kind: 1, status: 0, call_no: String::new() };
+        let i = Item { barcode: String::new(), branch: 1, kind: 1, status: 0, call_no: String::new(), reason: String::new() };
         add_items(&p, &by, b, &i, &["K1".into()]).await.unwrap();
         add_items(&p, &by, b, &Item { kind: 6, ..i }, &["K2".into()]).await.unwrap();
         let r = load(&c, a, "").await.unwrap();

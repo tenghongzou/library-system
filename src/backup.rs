@@ -274,19 +274,19 @@ pub async fn view(State(a): S, Extension(me): User) -> Result<Markup, Fail> {
     Ok(page(&me, "備份", html! {
         h1 { "備份" }
         @match state {
-            "off" => { p.no { "還沒有設定自動備份。請在主機設定 LIBRARY_BACKUP_DIR 後重新啟動。" } }
-            "ok" => { p.yes { "最近 36 小時內有成功的備份。" } }
-            _ => { p.no { "超過 36 小時沒有成功的備份，請立即處理。" } }
+            "off" => { p.note.no { (crate::ui::icon("circle-x")) span { "還沒有設定自動備份。請在主機設定 LIBRARY_BACKUP_DIR 後重新啟動。" } } }
+            "ok" => { p.note.yes { (crate::ui::icon("circle-check")) span { "最近 36 小時內有成功的備份。" } } }
+            _ => { p.note.no { (crate::ui::icon("circle-x")) span { "超過 36 小時沒有成功的備份，請立即處理。" } } }
         }
         @if let Some(s) = &a.backup {
             p { "每天自動備份到 " code { (s.dir.display()) } "，每週自動還原一次到暫時的資料庫並核對筆數。保留最近 7 天、5 週各一份、12 個月各一份。" }
-            form.inline method="post" action="/backup" { button { "立即備份" } button formaction="/backup/drill" { "立即還原演練" } }
+            form.inline method="post" action="/backup" { button { "立即備份" } button.ghost formaction="/backup/drill" { "立即還原演練" } }
         }
-        @if !rows.is_empty() { div.scroll { table {
+        @if !rows.is_empty() { div.scroll tabindex="0" role="region" aria-label="紀錄" { table {
             thead { tr { th { "開始時間" } th { "項目" } th { "結果" } th.n { "秒數" } th.n { "大小（KB）" } th { "說明" } } }
             tbody { @for r in &rows { tr {
                 td.time { (r.get::<_, String>(2)) } td { @if r.get::<_, &str>(0) == "drill" { "還原演練" } @else { "備份" } }
-                td { @match r.get::<_, Option<bool>>(1) { Some(true) => { span.yes { "成功" } } Some(false) => { span.no { "失敗" } } None => { "進行中或中斷" } } }
+                td { @match r.get::<_, Option<bool>>(1) { Some(true) => { (crate::ui::ok("成功")) } Some(false) => { (crate::ui::bad("失敗")) } None => { "進行中或中斷" } } }
                 td.n { (r.get::<_, Option<i32>>(3).map(|n| n.to_string()).unwrap_or_default()) } td.n { (r.get::<_, Option<i64>>(4).map(|n| comma(n / 1024)).unwrap_or_default()) } td { (r.get::<_, String>(5)) }
             } } }
         } } }

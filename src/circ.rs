@@ -186,6 +186,33 @@ pub async fn renew(pool: &Pool, by: &By, barcode: &str, own: Option<i64>) -> Res
     Ok(Loan { barcode: barcode.into(), title: r.get(3), due_at: l.get(0), renewed: l.get(1) })
 }
 
+#[derive(Debug, Serialize)]
+pub struct Standing {
+    pub card_no: String,
+    pub name: String,
+    pub kind: String,
+    pub max_loans: i32,
+    pub loans: i64,
+    pub overdue: i64,
+    pub owed: i64,
+    /// 可以領取的預約
+    pub ready: i64,
+    pub blocked: bool,
+    pub expired: bool,
+}
+
+/// 櫃檯確認「現在是誰在借」用的摘要。不含借了什麼，也不寫稽核：
+/// 緊接著的借書紀錄會和它時間相連，等於從稽核就能查出誰借了什麼
+pub async fn standing(pool: &Pool, card: &str) -> Res<Standing> {
+    let c = pool.get().await?;
+    let s = c.prepare_cached(
+        "SELECT p.name, t.name, t.max_loans, count(l.item_id), count(*) FILTER (WHERE l.due_at < now()), (SELECT coalesce(sum(balance), 0) FROM fee f WHERE f.patron_id = p.id AND balance > 0),
+                (SELECT count(*) FROM hold h WHERE h.patron_id = p.id AND h.status = 2), p.blocked, p.expires < (now() AT TIME ZONE 'Asia/Taipei')::date
+         FROM patron p JOIN patron_type t ON t.id = p.type_id LEFT JOIN loan l ON l.patron_id = p.id WHERE p.card_no = $1 GROUP BY p.id, t.id").await?;
+    let r = c.query_opt(&s, &[&card]).await?.ok_or(NotFound("查無此借書證"))?;
+    Ok(Standing { card_no: card.into(), name: r.get(0), kind: r.get(1), max_loans: r.get(2), loans: r.get(3), overdue: r.get(4), owed: r.get(5), ready: r.get(6), blocked: r.get(7), expired: r.get(8) })
+}
+
 pub async fn patron(pool: &Pool, by: &By, card: &str) -> Res<Patron> {
     let c = pool.get().await?;
     let s = c.prepare_cached(
@@ -245,6 +272,9 @@ pub(crate) mod tests {
         assert_eq!(renew(&p, &By::default(), "B1", None).await.unwrap().renewed, 2);
         assert_eq!(renew(&p, &By::default(), "B1", None).await.unwrap_err(), Denied("已達續借次數上限"));
         assert_eq!(patron(&p, &By::default(), "P1").await.unwrap().loans.len(), 1);
+        let s = standing(&p, "P1").await.unwrap();
+        assert_eq!((s.loans, s.overdue, s.owed, s.blocked), (1, 0, 0, false));
+        assert!(standing(&p, "BLOCKED").await.unwrap().blocked && standing(&p, "OLD").await.unwrap().expired);
 
         let r = checkin(&p, &By::default(), "B1").await.unwrap();
         assert!(!r.overdue);

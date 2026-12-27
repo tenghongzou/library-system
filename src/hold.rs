@@ -254,9 +254,10 @@ mod tests {
         assert_eq!(patron::owed(&c, p1).await.unwrap(), 820);
         assert_eq!(checkout(&p, &by, "P1", "B4").await.unwrap_err(), Denied("未繳費用已達上限，請先繳清"));
         assert_eq!(checkout(&p, &by, "P2", "B3").await.unwrap_err(), Denied("此資料登記為遺失，請交由館員處理"));
-        assert!(patron::settle(&p, &by, p1, 821, false).await.is_err());
-        assert_eq!(patron::settle(&p, &by, p1, 700, false).await.unwrap(), 120);
-        assert_eq!(patron::settle(&p, &by, p1, 120, true).await.unwrap(), 0);
+        assert!(patron::settle(&p, &by, p1, 821, None).await.is_err());
+        assert_eq!(patron::settle(&p, &by, p1, 700, None).await.unwrap(), 120);
+        assert!(patron::settle(&p, &by, p1, 120, Some(" ")).await.is_err(), "減免要有原因");
+        assert_eq!(patron::settle(&p, &by, p1, 120, Some("館方疏失")).await.unwrap(), 0);
         let t = c.query_one("SELECT sum(amount) FILTER (WHERE waived), sum(amount) FILTER (WHERE NOT waived) FROM fee_tx", &[]).await.unwrap();
         assert_eq!((t.get::<_, i64>(0), t.get::<_, i64>(1)), (120, 700), "帳目要對得起來");
         checkout(&p, &by, "P1", "B4").await.unwrap();

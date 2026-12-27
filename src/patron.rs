@@ -176,9 +176,13 @@ pub async fn owed(c: &impl GenericClient, patron: i64) -> Res<i64> {
     Ok(c.query_one("SELECT coalesce(sum(balance), 0) FROM fee WHERE patron_id = $1 AND balance > 0", &[&patron]).await?.get(0))
 }
 
-/// 收款或減免，從最早的一筆開始沖銷。回傳剩餘未繳金額
-pub async fn settle(pool: &Pool, by: &By, patron: i64, amount: i32, waive: bool) -> Res<i64> {
+/// 收款，或在 waive 有原因時減免，從最早的一筆開始沖銷。回傳剩餘未繳金額
+pub async fn settle(pool: &Pool, by: &By, patron: i64, amount: i32, waive: Option<&str>) -> Res<i64> {
     check_amount(amount)?;
+    let reason = waive.map(str::trim);
+    if reason.is_some_and(|r| r.is_empty() || r.chars().count() > 200) {
+        return Err(Denied("請填寫減免原因（200 字以內）"));
+    }
     let mut c = pool.get().await?;
     let tx = c.transaction().await?;
     let card = card_of(&tx, patron).await?;
@@ -195,12 +199,15 @@ pub async fn settle(pool: &Pool, by: &By, patron: i64, amount: i32, waive: bool)
         }
         left -= take;
         tx.execute("UPDATE fee SET balance = balance - $2 WHERE id = $1", &[&r.get::<_, i64>(0), &take]).await?;
-        tx.execute("INSERT INTO fee_tx (fee_id, staff_id, amount, waived, via) VALUES ($1, $2, $3, $4, $5)", &[&r.get::<_, i64>(0), &by.staff, &take, &waive, &by.via]).await?;
+        tx.execute("INSERT INTO fee_tx (fee_id, staff_id, amount, waived, via) VALUES ($1, $2, $3, $4, $5)", &[&r.get::<_, i64>(0), &by.staff, &take, &reason.is_some(), &by.via]).await?;
     }
     if left != 0 {
         return Err(Internal("沖銷金額不符".into()));
     }
-    auth::log(&tx, by, if waive { "fee_waive" } else { "fee_pay" }, &card, &format!("{amount} 元")).await?;
+    match reason {
+        Some(r) => auth::log(&tx, by, "fee_waive", &card, &format!("{amount} 元：{r}")).await?,
+        None => auth::log(&tx, by, "fee_pay", &card, &format!("{amount} 元")).await?,
+    }
     tx.commit().await?;
     Ok(total - amount as i64)
 }
