@@ -183,8 +183,8 @@ pub async fn renew(State(a): S, Extension(me): Me, Form(f): Form<Code>) -> Resul
 }
 /// 取消後會失去順位，先請讀者確認
 pub async fn ask_cancel(State(a): S, Extension(me): Me, Path(id): Path<i64>) -> Result<Markup, Fail> {
-    let r = a.pool.get().await?.query_opt("SELECT r.title, b.name FROM hold h JOIN record r ON r.id = h.record_id JOIN branch b ON b.id = h.branch_id WHERE h.id = $1 AND h.patron_id = $2", &[&id, &me.id]).await?.ok_or(Fail(StatusCode::NOT_FOUND, "查無此預約，可能已經取消或領取".into()))?;
-    Ok(page(&me, "取消預約", ui::confirm("取消預約", "/my", &[("題名", r.get(0)), ("取書館", r.get(1))], "取消後會失去目前的順位，再預約要重新排隊。", html! { form method="post" action=(format!("/my/holds/{id}/cancel")) { button.danger { "確認取消預約" } } })))
+    let r = a.pool.get().await?.query_opt("SELECT r.title, b.name, r.lang FROM hold h JOIN record r ON r.id = h.record_id JOIN branch b ON b.id = h.branch_id WHERE h.id = $1 AND h.patron_id = $2", &[&id, &me.id]).await?.ok_or(Fail(StatusCode::NOT_FOUND, "查無此預約，可能已經取消或領取".into()))?;
+    Ok(page(&me, "取消預約", ui::confirm("取消預約", "/my", &[("題名", ui::title(r.get(2), r.get(0))), ("取書館", html! { (r.get::<_, String>(1)) })], "取消後會失去目前的順位，再預約要重新排隊。", html! { form method="post" action=(format!("/my/holds/{id}/cancel")) { button.danger { "確認取消預約" } } })))
 }
 pub async fn cancel(State(a): S, Extension(me): Me, Path(id): Path<i64>) -> Result<Response, Fail> {
     let r = hold::cancel(&a.pool, &me.by, id, Some(me.id)).await;
@@ -199,25 +199,40 @@ pub struct HoldForm {
     #[serde(default)]
     item: i64,
 }
-async fn hold_page(a: &App, me: &Reader, f: &HoldForm, error: Option<&str>) -> Result<Markup, Fail> {
+/// 預約哪一筆，以及取書館與冊次的欄位。讀者自助與館員代辦共用
+pub struct HoldFields {
+    pub title: Markup,
+    pub about: Markup,
+    pub inputs: Markup,
+}
+pub async fn hold_fields(a: &App, record: i64, branch: i16, item: i64) -> Result<HoldFields, Fail> {
     let c = a.pool.get().await?;
-    let r = c.query_opt("SELECT title, kind, (SELECT count(*) FROM hold WHERE record_id = $1 AND status = 0) FROM record WHERE id = $1 AND NOT deleted", &[&f.record]).await?.ok_or(Fail(StatusCode::NOT_FOUND, "查無此書目".into()))?;
-    let items = c.query("SELECT i.id, i.barcode, i.call_no, b.name FROM item i JOIN branch b ON b.id = i.branch_id WHERE i.record_id = $1 AND i.status IN (0, 2) ORDER BY i.id LIMIT 200", &[&f.record]).await?;
+    let r = c.query_opt("SELECT title, kind, (SELECT count(*) FROM hold WHERE record_id = $1 AND status = 0), lang, creator, year FROM record WHERE id = $1 AND NOT deleted", &[&record]).await?.ok_or(Fail(StatusCode::NOT_FOUND, "查無此書目".into()))?;
+    // 指定的那件排最前面，冊數超過上限時也一定在清單裡
+    let items = c.query("SELECT i.id, i.barcode, i.call_no, b.name FROM item i JOIN branch b ON b.id = i.branch_id WHERE i.record_id = $1 AND i.status IN (0, 2) ORDER BY i.id = $2 DESC, i.id LIMIT 200", &[&record, &item]).await?;
     drop(c);
-    Ok(page(me, "預約", html! {
-        p { a href=(format!("/record/{}", f.record)) { "回書目" } }
-        h1 { "預約「" (r.get::<_, String>(0)) "」" }
-        p.meta { (kind_name(r.get(1))) " · 目前 " (r.get::<_, i64>(2)) " 人等候" }
-        (notice(error.map(Err)))
-        form.narrow method="post" action="/my/hold" {
-            input type="hidden" name="record" value=(f.record);
-            label for="branch" { "取書館" } select #branch name="branch" { @for (id, n) in branches(a).await? { option value=(id) selected[id == f.branch] { (n) } } }
+    Ok(HoldFields {
+        title: ui::title(r.get(3), r.get(0)),
+        about: html! { p.meta { (kind_name(r.get(1))) @if let Some(x) = r.get::<_, Option<String>>(4) { " · " (x) } @if let Some(x) = r.get::<_, Option<i16>>(5) { " · " (x) } " · 目前 " (r.get::<_, i64>(2)) " 人等候" } },
+        inputs: html! {
+            input type="hidden" name="record" value=(record);
+            label for="branch" { "取書館" } select #branch name="branch" { @for (id, n) in branches(a).await? { option value=(id) selected[id == branch] { (n) } } }
             @if items.len() > 1 {
                 label for="item" { "要哪一件（套書或期刊請指定冊次）" }
-                select #item name="item" { option value="0" { "任何一件都可以" } @for i in &items { @let id: i64 = i.get(0); option value=(id) selected[id == f.item] { (i.get::<_, Option<String>>(2).unwrap_or_default()) " " (i.get::<_, String>(1)) "（" (i.get::<_, String>(3)) "）" } } }
+                select #item name="item" { option value="0" { "任何一件都可以" } @for i in &items { @let id: i64 = i.get(0); option value=(id) selected[id == item] { (i.get::<_, Option<String>>(2).unwrap_or_default()) " " (i.get::<_, String>(1)) "（" (i.get::<_, String>(3)) "）" } } }
             }
-            button { "預約" }
-        }
+        },
+    })
+}
+
+async fn hold_page(a: &App, me: &Reader, f: &HoldForm, error: Option<&str>) -> Result<Markup, Fail> {
+    let h = hold_fields(a, f.record, f.branch, f.item).await?;
+    Ok(page(me, "預約", html! {
+        p { a href=(format!("/record/{}", f.record)) { "回書目" } }
+        h1 { "預約「" (h.title) "」" }
+        (h.about)
+        (notice(error.map(Err)))
+        form.narrow method="post" action="/my/hold" { (h.inputs) button { "預約" } }
         p { "可以取書時會通知你，並保留 " (hold::PICKUP_DAYS) " 天。" }
     }))
 }

@@ -79,6 +79,13 @@ pub async fn on_checkout(tx: &Transaction<'_>, patron: i64, item: i64, record: i
     Ok(())
 }
 
+/// SQL 條件：這類讀者借得到這筆書目（item 為 NULL 時不指定冊次），包括訂購中的。參數是 SQL 運算式，不可放使用者輸入
+pub fn obtainable(record: &str, kind: &str, item: &str) -> String {
+    format!(
+        "(EXISTS (SELECT 1 FROM item i JOIN loan_rule u ON u.type_id = {kind} AND u.kind = i.kind WHERE i.record_id = {record} AND i.status IN (0, 2) AND ({item} IS NULL OR i.id = {item}))
+          OR ({item} IS NULL AND EXISTS (SELECT 1 FROM purchase_line l JOIN purchase o ON o.id = l.purchase_id JOIN record r ON r.id = l.record_id JOIN loan_rule u ON u.type_id = {kind} AND u.kind = r.kind WHERE l.record_id = {record} AND o.status = 1 AND l.received + l.cancelled < l.qty)))")
+}
+
 #[derive(Debug, Serialize)]
 pub struct Placed {
     pub id: i64,
@@ -102,15 +109,13 @@ pub async fn place(pool: &Pool, by: &By, patron: i64, record: i64, want: Option<
         return Err(Denied("請選擇取書館"));
     }
     let q = tx.query_one(
-        "SELECT EXISTS (SELECT 1 FROM item i JOIN loan_rule u ON u.type_id = $2 AND u.kind = i.kind WHERE i.record_id = $1 AND i.status IN (0, 2) AND ($3::bigint IS NULL OR i.id = $3))
-                  OR ($3::bigint IS NULL AND EXISTS (SELECT 1 FROM purchase_line l JOIN purchase o ON o.id = l.purchase_id JOIN record r ON r.id = l.record_id JOIN loan_rule u ON u.type_id = $2 AND u.kind = r.kind WHERE l.record_id = $1 AND o.status = 1 AND l.received + l.cancelled < l.qty)),
-                EXISTS (SELECT 1 FROM loan l JOIN item i ON i.id = l.item_id WHERE l.patron_id = $4 AND i.record_id = $1 AND ($3::bigint IS NULL OR i.id = $3))",
+        &format!("SELECT {}, EXISTS (SELECT 1 FROM loan l JOIN item i ON i.id = l.item_id WHERE l.patron_id = $4 AND i.record_id = $1 AND ($3::bigint IS NULL OR i.id = $3))", obtainable("$1", "$2", "$3::bigint")),
         &[&record, &p.get::<_, i16>(0), &want, &patron]).await?;
     if !q.get::<_, bool>(0) {
         return Err(Denied("沒有可以外借的館藏，不能預約"));
     }
     if q.get(1) {
-        return Err(Denied("你已經借了這筆資料"));
+        return Err(Denied("已經借了這筆資料，不必預約"));
     }
     let id: i64 = tx.query_opt("INSERT INTO hold (record_id, want_item, patron_id, branch_id) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING RETURNING id", &[&record, &want, &patron, &branch]).await?.ok_or(Denied("已經預約過這筆資料"))?.get(0);
     let ahead = tx.query_one("SELECT count(*) FROM hold WHERE record_id = $1 AND id < $2 AND status = 0", &[&record, &id]).await?.get(0);
@@ -172,7 +177,7 @@ mod tests {
         // 只留一件可借，方便排隊
         c.batch_execute("UPDATE item SET status = 1 WHERE record_id = 1 AND barcode NOT IN ('B1', 'B2')").await.unwrap();
         checkout(&p, &at(1), "P1", "B1").await.unwrap();
-        assert_eq!(place(&p, &at(1), p1, 1, None, 1).await.unwrap_err(), Denied("你已經借了這筆資料"));
+        assert_eq!(place(&p, &at(1), p1, 1, None, 1).await.unwrap_err(), Denied("已經借了這筆資料，不必預約"));
         assert_eq!(place(&p, &at(1), p2, 2, None, 1).await.unwrap_err(), Denied("沒有可以外借的館藏，不能預約"));
         assert!(place(&p, &at(1), blocked, 1, None, 1).await.is_err());
         assert_eq!(place(&p, &at(1), p2, 1, None, 2).await.unwrap().ahead, 0);

@@ -193,7 +193,7 @@ pub async fn new_order(State(a): S, Extension(me): User, Form(f): Raw) -> Result
 async fn order_page(a: &App, me: &Me, id: i64, msg: Msg<'_>, typed: &F) -> Result<Markup, Fail> {
     let c = a.pool.get().await?;
     let o = c.query_opt("SELECT v.name, v.contact, p.status, p.ordered_on, p.expected_on FROM purchase p JOIN vendor v ON v.id = p.vendor_id WHERE p.id = $1", &[&id]).await?.ok_or(Fail(StatusCode::NOT_FOUND, "查無此訂單".into()))?;
-    let lines = c.query("SELECT l.id, r.id, r.title, coalesce(r.creator, ''), f.name, b.name, l.qty, l.price, l.received, l.cancelled, l.invoiced FROM purchase_line l JOIN record r ON r.id = l.record_id JOIN fund f ON f.id = l.fund_id JOIN branch b ON b.id = l.branch_id WHERE l.purchase_id = $1 ORDER BY l.id", &[&id]).await?;
+    let lines = c.query("SELECT l.id, r.id, r.title, coalesce(r.creator, ''), f.name, b.name, l.qty, l.price, l.received, l.cancelled, l.invoiced, r.lang FROM purchase_line l JOIN record r ON r.id = l.record_id JOIN fund f ON f.id = l.fund_id JOIN branch b ON b.id = l.branch_id WHERE l.purchase_id = $1 ORDER BY l.id", &[&id]).await?;
     let paid = c.query("SELECT i.number, i.on_date, sum(l.amount)::bigint FROM invoice_line l JOIN invoice i ON i.id = l.invoice_id JOIN purchase_line p ON p.id = l.line_id WHERE p.purchase_id = $1 GROUP BY i.id ORDER BY i.id", &[&id]).await?;
     let status: i16 = o.get(2);
     let n = |r: &tokio_postgres::Row, i: usize| r.get::<_, i32>(i);
@@ -210,7 +210,7 @@ async fn order_page(a: &App, me: &Me, id: i64, msg: Msg<'_>, typed: &F) -> Resul
         @if lines.is_empty() { p { "還沒有品項。" } } @else { div.scroll { table {
             thead { tr { th { "題名" } th { "預算" } th { "館別" } th.n { "數量" } th.n { "單價" } @if status > 0 { th.n { "已到" } th.n { "已核銷" } } th { "操作" } } }
             tbody { @for r in &lines { @let lid: i64 = r.get(0); @let open = n(r, 6) - n(r, 8) - n(r, 9); tr {
-                td { a href=(format!("/record/{}", r.get::<_, i64>(1))) { (r.get::<_, String>(2)) } " " small { (r.get::<_, String>(3)) }
+                td { a href=(format!("/record/{}", r.get::<_, i64>(1))) { (ui::title(r.get(11), r.get(2))) } " " small { (r.get::<_, String>(3)) }
                     @if status == 1 && open > 0 { details { summary { "驗收到貨" } form method="post" action=(act("receive")) { input type="hidden" name="line" value=(lid); label { "條碼（一行一個，最多 " (open) " 個）" textarea name="barcodes" rows="2" required autocapitalize="none" {} } button { "驗收並建立館藏" } } } } }
                 td { (r.get::<_, String>(4)) } td { (r.get::<_, String>(5)) } td.n { (n(r, 6)) @if n(r, 9) > 0 { " " small { "取消 " (n(r, 9)) } } } td.n { (comma(n(r, 7) as i64)) }
                 @if status > 0 { td.n { (n(r, 8)) } td.n { (n(r, 10)) } }
@@ -239,7 +239,7 @@ async fn order_page(a: &App, me: &Me, id: i64, msg: Msg<'_>, typed: &F) -> Resul
         @if status == 1 && lines.iter().any(|r| n(r, 10) + n(r, 9) < n(r, 6)) { details { summary { "核銷" } form method="post" action=(act("pay")) {
             div.filter { div { label { "單據號碼" input name="number" required maxlength="50"; } } div { label { "單據日期" input type="date" name="on" value=(today) required; } } }
             table { thead { tr { th { "題名" } th { "核銷數量" } th { "實付總額" } } } tbody { @for r in lines.iter().filter(|r| n(r, 10) + n(r, 9) < n(r, 6)) { @let lid: i64 = r.get(0); tr {
-                td { (r.get::<_, String>(2)) } td { @let most = n(r, 6) - n(r, 9) - n(r, 10); input name=(format!("qty{lid}")) inputmode="numeric" aria-label=(format!("核銷數量，「{}」，最多 {most}", r.get::<_, String>(2))); small { "最多 " (most) } } td { input name=(format!("amount{lid}")) inputmode="numeric" aria-label=(format!("實付總額，「{}」", r.get::<_, String>(2))); }
+                td { (ui::title(r.get(11), r.get(2))) } td { @let most = n(r, 6) - n(r, 9) - n(r, 10); input name=(format!("qty{lid}")) inputmode="numeric" aria-label=(format!("核銷數量，「{}」，最多 {most}", r.get::<_, String>(2))); small { "最多 " (most) } } td { input name=(format!("amount{lid}")) inputmode="numeric" aria-label=(format!("實付總額，「{}」", r.get::<_, String>(2))); }
             } } } }
             button { "核銷" }
         } } }
@@ -357,7 +357,7 @@ pub struct Serials {
 pub async fn serials(State(a): S, Extension(me): User, Query(q): Query<Serials>) -> Result<Markup, Fail> {
     let like = format!("%{}%", q.q.trim().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
     let rows = a.pool.get().await?.query(
-        "SELECT s.id, r.title, b.name, s.freq, s.ends_on, s.disabled, (SELECT i.label FROM issue i WHERE i.subscription_id = s.id AND i.status = 1 ORDER BY i.received_on DESC, i.id DESC LIMIT 1)
+        "SELECT s.id, r.title, b.name, s.freq, s.ends_on, s.disabled, (SELECT i.label FROM issue i WHERE i.subscription_id = s.id AND i.status = 1 ORDER BY i.received_on DESC, i.id DESC LIMIT 1), r.lang
          FROM subscription s JOIN record r ON r.id = s.record_id JOIN branch b ON b.id = s.branch_id WHERE r.title ILIKE $1 AND (NOT $2 OR (NOT s.disabled AND s.ends_on < (now() AT TIME ZONE 'Asia/Taipei')::date + 60)) ORDER BY s.disabled, r.title, s.id LIMIT 200", &[&like, &q.ending.is_some()]).await?;
     Ok(page(&me, "期刊訂閱", html! {
         h1 { "期刊訂閱" } @if q.ending.is_some() { p { "只列出 60 天內到期或已到期的訂閱。" } }
@@ -365,7 +365,7 @@ pub async fn serials(State(a): S, Extension(me): User, Query(q): Query<Serials>)
         form.search action="/serials" { label for="q" { "刊名" } div.row { input #q type="search" name="q" value=(q.q) maxlength="100"; button { "查詢" } } }
         @if rows.is_empty() { p { "沒有符合的訂閱。" } } @else { div.scroll { table {
             thead { tr { th { "刊名" } th { "館別" } th { "刊期" } th { "最近到館" } th { "訂閱到期" } } }
-            tbody { @for r in &rows { tr { td { a href=(format!("/serials/{}", r.get::<_, i32>(0))) { (r.get::<_, String>(1)) } } td { (r.get::<_, String>(2)) } td { (freq_name(r.get(3))) } td { (r.get::<_, Option<String>>(6).unwrap_or_default()) } td.time { @if r.get(5) { (ui::plain("ban", "已停訂")) } @else { (date(r.get(4))) } } } } }
+            tbody { @for r in &rows { tr { td { a href=(format!("/serials/{}", r.get::<_, i32>(0))) { (ui::title(r.get(7), r.get(1))) } } td { (r.get::<_, String>(2)) } td { (freq_name(r.get(3))) } td { (r.get::<_, Option<String>>(6).unwrap_or_default()) } td.time { @if r.get(5) { (ui::plain("ban", "已停訂")) } @else { (date(r.get(4))) } } } } }
         } } }
         @if rows.len() == 200 { p { "只列出前 200 筆，請輸入刊名縮小範圍。" } }
     }))
@@ -411,13 +411,13 @@ pub async fn subscribe(State(a): S, Extension(me): User, Form(f): Raw) -> Result
 
 async fn serial_page(a: &App, me: &Me, id: i32, msg: Msg<'_>) -> Result<Markup, Fail> {
     let c = a.pool.get().await?;
-    let s = c.query_opt("SELECT r.id, r.title, b.name, s.freq, s.ends_on, s.disabled, s.claim_days, coalesce(v.name, '未指定'), s.note FROM subscription s JOIN record r ON r.id = s.record_id JOIN branch b ON b.id = s.branch_id LEFT JOIN vendor v ON v.id = s.vendor_id WHERE s.id = $1", &[&id]).await?.ok_or(Fail(StatusCode::NOT_FOUND, "查無此訂閱".into()))?;
+    let s = c.query_opt("SELECT r.id, r.title, b.name, s.freq, s.ends_on, s.disabled, s.claim_days, coalesce(v.name, '未指定'), s.note, r.lang FROM subscription s JOIN record r ON r.id = s.record_id JOIN branch b ON b.id = s.branch_id LEFT JOIN vendor v ON v.id = s.vendor_id WHERE s.id = $1", &[&id]).await?.ok_or(Fail(StatusCode::NOT_FOUND, "查無此訂閱".into()))?;
     let issues = c.query("SELECT i.id, i.label, i.expected_on, i.status, i.received_on, i.claims, i.claimed_on, i.vol, i.no, i.seq IS NOT NULL, t.barcode FROM issue i LEFT JOIN item t ON t.id = i.item_id WHERE i.subscription_id = $1 ORDER BY i.expected_on DESC, i.id DESC LIMIT 120", &[&id]).await?;
     drop(c);
     let today = taipei_now().date_naive();
     Ok(page(me, s.get(1), html! {
         p { a href="/serials" { "回期刊訂閱" } }
-        h1 { (s.get::<_, String>(1)) }
+        h1 { (ui::title(s.get(9), s.get(1))) }
         p.meta { (s.get::<_, String>(2)) " · " (freq_name(s.get(3))) " · " (s.get::<_, String>(7)) @if s.get(5) { " · " (ui::plain("ban", "已停訂")) } " · " a href=(format!("/record/{}", s.get::<_, i64>(0))) { "公開頁面" } @if !s.get::<_, String>(8).is_empty() { " · " (s.get::<_, String>(8)) } }
         (notice(msg))
         div.scroll { table {
@@ -489,10 +489,10 @@ pub async fn issue_act(State(a): S, Extension(me): User, Path((id, what)): Path<
 async fn arrivals_page(a: &App, me: &Me, late: bool, msg: Msg<'_>) -> Result<Markup, Fail> {
     let c = a.pool.get().await?;
     let rows = if late {
-        c.query("SELECT i.id, s.id, r.title, i.label, i.expected_on, i.claims, i.claimed_on, coalesce(v.name, '未指定廠商'), coalesce(v.contact, ''), b.name FROM issue i JOIN subscription s ON s.id = i.subscription_id JOIN record r ON r.id = s.record_id JOIN branch b ON b.id = s.branch_id LEFT JOIN vendor v ON v.id = s.vendor_id
+        c.query("SELECT i.id, s.id, r.title, i.label, i.expected_on, i.claims, i.claimed_on, coalesce(v.name, '未指定廠商'), coalesce(v.contact, ''), b.name, r.lang FROM issue i JOIN subscription s ON s.id = i.subscription_id JOIN record r ON r.id = s.record_id JOIN branch b ON b.id = s.branch_id LEFT JOIN vendor v ON v.id = s.vendor_id
             WHERE i.status = 0 AND i.expected_on + s.claim_days < (now() AT TIME ZONE 'Asia/Taipei')::date AND (i.claimed_on IS NULL OR i.claimed_on + s.claim_days < (now() AT TIME ZONE 'Asia/Taipei')::date) ORDER BY 8, r.title, i.expected_on LIMIT 300", &[]).await?
     } else {
-        c.query("SELECT i.id, s.id, r.title, i.label, i.expected_on, i.claims, i.claimed_on, '', '', '' FROM issue i JOIN subscription s ON s.id = i.subscription_id JOIN record r ON r.id = s.record_id
+        c.query("SELECT i.id, s.id, r.title, i.label, i.expected_on, i.claims, i.claimed_on, '', '', '', r.lang FROM issue i JOIN subscription s ON s.id = i.subscription_id JOIN record r ON r.id = s.record_id
             WHERE i.status = 0 AND s.branch_id = $1 AND i.expected_on <= (now() AT TIME ZONE 'Asia/Taipei')::date + 7 ORDER BY r.title, i.expected_on LIMIT 300", &[&me.by.branch.unwrap_or(0)]).await?
     };
     drop(c);
@@ -506,7 +506,7 @@ async fn arrivals_page(a: &App, me: &Me, late: bool, msg: Msg<'_>) -> Result<Mar
             thead { tr { @if late { th { "廠商" } } th { "刊名" } th { "卷期" } th { "預定日" } th { "操作" } } }
             tbody { @for r in &rows { @let on: NaiveDate = r.get(4); tr {
                 @if late { td { (r.get::<_, String>(7)) br; small { (r.get::<_, String>(8)) } } }
-                td { a href=(format!("/serials/{}", r.get::<_, i32>(1))) { (r.get::<_, String>(2)) } @if late { " " small { (r.get::<_, String>(9)) } } } td { (r.get::<_, String>(3)) @if r.get::<_, i16>(5) > 0 { " " small { "已催 " (r.get::<_, i16>(5)) " 次" } } }
+                td { a href=(format!("/serials/{}", r.get::<_, i32>(1))) { (ui::title(r.get(10), r.get(2))) } @if late { " " small { (r.get::<_, String>(9)) } } } td { (r.get::<_, String>(3)) @if r.get::<_, i16>(5) > 0 { " " small { "已催 " (r.get::<_, i16>(5)) " 次" } } }
                 td.time { @if on < today { (ui::warn(format!("{on} 已過預定日"))) } @else { (on) } }
                 td { @if late { form method="post" action=(format!("/issues/{}/claim", r.get::<_, i64>(0))) { input type="hidden" name="back" value="late"; button aria-label=(format!("記錄已催缺，{} {}", r.get::<_, &str>(2), r.get::<_, &str>(3))) { "記錄已催缺" } } } @else { (receive_form(r.get(0), "arrivals", &format!("{} {}", r.get::<_, &str>(2), r.get::<_, &str>(3)))) } }
             } } }

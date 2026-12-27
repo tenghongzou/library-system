@@ -24,12 +24,17 @@ const show = p => {
 const clear = () => { show(null); $('card').value = ''; $('barcode').value = ''; (act() === 'checkout' ? $('card') : $('barcode')).focus(); };
 
 // kind：yes 完成、go 要另外處理、warn 完成但有事要說、no 沒有完成
-const report = (kind, name, head, code, detail) => {
+// 題名要標語言，報讀軟體才會用對的語音；bdi 隔開由右至左的文字
+const title = d => { const b = el('bdi', d.title); if (d.lang) b.lang = d.lang; return b; };
+// detail 是文字與節點的清單，會同時放進三個地方，所以每次都複製
+const report = (kind, name, head, code, ...detail) => {
+  $('ok').textContent = ''; $('bad').textContent = '';
+  const say = e => { e.append(...detail.map(x => typeof x === 'string' ? x : x.cloneNode(true))); return e; };
   const b = el('b', ''); b.append(icon(name), head);
-  $('latest').className = kind; $('latest').replaceChildren(b, el('p', detail), el('p', code));
-  $(kind === 'no' ? 'bad' : 'ok').textContent = `${head}。${detail}`;
+  $('latest').className = kind; $('latest').replaceChildren(b, say(el('p', '')), el('p', code));
+  say($(kind === 'no' ? 'bad' : 'ok')).prepend(`${head}。`);
   const li = document.createElement('li'), t = el('span', ''); li.className = kind;
-  t.append(el('b', head), `　${detail}`);
+  t.append(el('b', head), '　'); say(t);
   li.append(icon(name), t, el('span', code, 'id')); $('log').prepend(li);
 };
 const call = async (path, body) => {
@@ -42,16 +47,19 @@ const call = async (path, body) => {
 const reason = e => e instanceof TypeError || e instanceof SyntaxError ? '連線失敗，請重新刷一次確認結果' : e.message;
 const load = async card => {
   try { show(await call('cards/' + encodeURIComponent(card))); return true; }
-  catch (e) { report('no', 'circle-x', '沒有找到讀者', card, reason(e)); $('card').value = ''; $('card').focus(); return false; }
+  catch (e) { report('no', 'circle-x', '沒有找到讀者', card, reason(e)); $('card').value = '';
+    // 條碼刷到一半時不搶游標，否則會被切成兩段
+    if (!$('barcode').value) $('card').focus();
+    return false; }
 };
 const day = s => new Date(s).toLocaleDateString('zh-TW', { timeZone: 'Asia/Taipei' });
 const returned = (d, code) => {
   const n = d.next, fee = d.overdue ? `逾期歸還，產生費用 ${d.fine} 元。` : '';
-  if (n?.status === 'ready') report('go', 'bookmark-check', `放到預約架，保留給 ${n.patron}`, code, `「${d.title}」${fee}借書證 ${n.card}`);
-  else if (n?.status === 'transfer') report('go', 'truck', `送往${n.branch}`, code, `「${d.title}」有讀者在該館預約。${fee}`);
-  else if (n) report('yes', 'circle-check', '預約已取消，可以上架', code, `「${d.title}」館藏地：${d.home_branch}`);
-  else if (d.overdue) report('warn', 'triangle-alert', d.fine ? `已歸還，逾期費用 ${d.fine} 元` : '已歸還，有逾期', code, `「${d.title}」送回${d.home_branch}`);
-  else report('yes', 'circle-check', '已歸還', code, `「${d.title}」送回${d.home_branch}`);
+  if (n?.status === 'ready') report('go', 'bookmark-check', `放到預約架，保留給 ${n.patron}`, code, '「', title(d), `」${fee}借書證 ${n.card}`);
+  else if (n?.status === 'transfer') report('go', 'truck', `送往${n.branch}`, code, '「', title(d), `」有讀者在該館預約。${fee}`);
+  else if (n) report('yes', 'circle-check', '預約已取消，可以上架', code, '「', title(d), `」館藏地：${d.home_branch}`);
+  else if (d.overdue) report('warn', 'triangle-alert', d.fine ? `已歸還，逾期費用 ${d.fine} 元` : '已歸還，有逾期', code, '「', title(d), `」送回${d.home_branch}`);
+  else report('yes', 'circle-check', '已歸還', code, '「', title(d), `」送回${d.home_branch}`);
 };
 
 f.addEventListener('change', e => { if (e.target.name === 'act') clear(); });
@@ -74,9 +82,11 @@ f.addEventListener('submit', async e => {
   try {
     const d = await call(a, { card: p?.card_no ?? '', barcode: code });
     if (a === 'checkin') return returned(d, code);
-    if (a === 'renew') return report('yes', 'circle-check', `已續借到 ${day(d.due_at)}`, code, `「${d.title}」`);
+    if (a === 'renew') return report('yes', 'circle-check', `已續借到 ${day(d.due_at)}`, code, '「', title(d), `」`);
     p.loans++;
     if (who === p) show(p);
-    report('yes', 'circle-check', `已借給 ${p.name}`, code, `「${d.title}」${day(d.due_at)} 到期`);
+    report('yes', 'circle-check', `已借給 ${p.name}`, code, '「', title(d), `」${day(d.due_at)} 到期`);
   } catch (err) { report('no', 'circle-x', { checkout: `沒有借出（${p?.name}）`, checkin: '沒有歸還', renew: '沒有續借' }[a], code, reason(err)); }
 });
+// 瀏覽器的 autofocus 會晚幾毫秒，開頁後馬上刷證可能漏掉第一個字
+$('card').focus();

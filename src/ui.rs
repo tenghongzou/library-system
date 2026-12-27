@@ -69,7 +69,7 @@ pub fn notice(msg: Option<Result<&str, &str>>) -> Markup {
 }
 
 /// 不能復原的操作先給人看清楚再送出
-pub fn confirm(title: &str, back: &str, facts: &[(&str, String)], effect: &str, form: Markup) -> Markup {
+pub fn confirm(title: &str, back: &str, facts: &[(&str, Markup)], effect: &str, form: Markup) -> Markup {
     html! {
         h1 { (title) }
         dl { @for (k, v) in facts { dt { (k) } dd { (v) } } }
@@ -211,6 +211,11 @@ pub async fn asset(axum::extract::OriginalUri(u): axum::extract::OriginalUri) ->
         _ => ("image/x-icon", include_bytes!("../assets/brand/favicon.ico")),
     };
     ([(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, "public, max-age=604800")], body).into_response()
+}
+
+/// 題名：標上語言，並隔開文字方向，阿拉伯文旁邊的標點才不會跑位
+pub fn title(code: Option<&str>, text: &str) -> Markup {
+    html! { bdi lang=[lang(code, text)] { (text) } }
 }
 
 /// 題名的語言標記，讓報讀軟體用對的語音。與實際文字對不上時不標，免得更糟

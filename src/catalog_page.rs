@@ -57,7 +57,7 @@ pub async fn home(State(a): S, Extension(me): User, Query(s): Query<Search>) -> 
             @else {
                 h2 { "共 " (comma(f.total as i64)) " 筆" @if f.total as usize > hits.len() { "，列出前 " (hits.len()) " 筆" } }
                 ul.plainlist { @for h in &hits { li {
-                    a href=(format!("/catalog/{}", h.id)) { (h.title) }
+                    a href=(format!("/catalog/{}", h.id)) { (ui::title(h.lang.as_deref(), &h.title)) }
                     p.meta { (ui::kind_tag(h.kind_no)) @if let Some(c) = &h.creator { " · " (c) } @if let Some(y) = h.year { " · " (y) } " · 編號 " (h.id) }
                 } } }
             }
@@ -94,7 +94,7 @@ fn names(title: &str, field: &str, hint: &str, kinds: &[i16], v: &[(i16, String)
     } }
 }
 
-fn new_page(me: &Me, f: &NewForm, error: Option<&str>, dup: &[(i64, String)]) -> Markup {
+fn new_page(me: &Me, f: &NewForm, error: Option<&str>, dup: &[(i64, Markup)]) -> Markup {
     let d = &f.d;
     page(me, "新增書目", html! {
         p { a href="/catalog" { "回書目" } }
@@ -167,7 +167,7 @@ pub async fn create(State(a): S, Extension(me): User, Form(raw): Raw) -> Result<
     if !f.anyway && !f.d.number.is_empty() {
         let (_, hits) = find(&a, &Params { q: normalize_id(&f.d.number), ..Default::default() }).await?;
         if !hits.is_empty() {
-            let dup: Vec<_> = hits.into_iter().take(5).map(|h| (h.id, h.title)).collect();
+            let dup: Vec<_> = hits.into_iter().take(5).map(|h| (h.id, ui::title(h.lang.as_deref(), &h.title))).collect();
             return Ok((StatusCode::CONFLICT, new_page(&me, &f, None, &dup)).into_response());
         }
     }
@@ -210,7 +210,7 @@ pub async fn external(State(a): S, Extension(me): User, Query(f): Query<External
             let mut dup = None;
             for n in s.extra.ids.iter().filter(|n| crate::marc::valid_number(n)).take(3) {
                 if let Some(h) = find(&a, &Params { q: n.clone(), ..Default::default() }).await?.1.into_iter().next() {
-                    dup = Some((h.id, h.title));
+                    dup = Some((h.id, ui::title(h.lang.as_deref(), &h.title)));
                     break;
                 }
             }
@@ -233,7 +233,7 @@ pub async fn external(State(a): S, Extension(me): User, Query(f): Query<External
             None => {}
         }
         ul.plainlist { @for (m, s, dup) in &rows { li {
-            strong { (s.title) }
+            strong { (ui::title(s.lang.as_deref(), &s.title)) }
             p.meta { (kind_name(s.kind as i16)) @if let Some(c) = &s.creator { " · " (c) } @if let Some(y) = s.year { " · " (y) } }
             @if let Some((id, t)) = dup { p { (ui::warn("館內可能已有：")) " " a href=(format!("/catalog/{id}")) { (t) } } }
             details { summary { "MARC 欄位" } pre.marcview { (m.to_text()) } }
@@ -305,7 +305,7 @@ async fn record_page(a: &App, me: &Me, id: i64, v: &View, msg: Msg<'_>, form: Op
     };
     Ok(page(me, &r.title, html! {
         p { a href="/catalog" { "回書目" } }
-        h1 { (r.title) }
+        h1 { (ui::title(r.marc.summary().and_then(|s| s.lang).as_deref(), &r.title)) }
         p.meta { (kind_name(r.kind)) " · 編號 " (id) " · 來源 " (r.source) " " (r.control_no)
             @if !r.deleted { " · " a href=(format!("/record/{id}")) { "公開頁面" } " · " a href=(format!("/catalog/new?parent={id}")) { "新增下層書目" } }
             @if me.has(AUDIT) { " · " a href=(format!("/audit?target={id}")) { "操作紀錄" } }
@@ -445,7 +445,7 @@ pub async fn add_items(State(a): S, Extension(me): User, Path(id): Path<i64>, Fo
 async fn item_page(a: &App, me: &Me, id: i64, form: Option<&Item>, error: Option<&str>) -> Result<Markup, Fail> {
     let c = a.pool.get().await?;
     let (record, now) = catalog::load_item(&c, id, "").await?;
-    let r = c.query_one("SELECT r.title, l.patron_id, to_char(l.due_at AT TIME ZONE 'Asia/Taipei', 'YYYY-MM-DD') FROM item i JOIN record r ON r.id = i.record_id LEFT JOIN loan l ON l.item_id = i.id WHERE i.id = $1", &[&id]).await?;
+    let r = c.query_one("SELECT r.title, l.patron_id, to_char(l.due_at AT TIME ZONE 'Asia/Taipei', 'YYYY-MM-DD'), r.lang FROM item i JOIN record r ON r.id = i.record_id LEFT JOIN loan l ON l.item_id = i.id WHERE i.id = $1", &[&id]).await?;
     drop(c);
     let (loan, i) = (r.get::<_, Option<i64>>(1), form.unwrap_or(&now));
     // 遺失與註銷會讓館藏從公開目錄消失，和一般修改分開，並要求原因
@@ -457,7 +457,7 @@ async fn item_page(a: &App, me: &Me, id: i64, form: Option<&Item>, error: Option
     } } };
     Ok(page(me, &now.barcode, html! {
         p { a href=(format!("/catalog/{record}")) { "回書目" } }
-        h1 { (r.get::<_, String>(0)) }
+        h1 { (ui::title(r.get(3), r.get(0))) }
         dl { dt { "條碼" } dd.id { (now.barcode) } dt { "狀態" } dd { (STATUS.get(now.status as usize).unwrap_or(&"")) @if let Some(d) = r.get::<_, Option<String>>(2) { "，借出中，" (d) " 到期" } } }
         (notice(error.map(Err)))
         form.narrow method="post" action=(format!("/items/{id}")) autocomplete="off" {

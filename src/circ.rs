@@ -1,5 +1,6 @@
 //! 流通：借書、還書、續借。每個動作與它的稽核紀錄在同一個資料庫交易。
 use crate::{auth::{self, By}, hold::{self, Next}, patron::charge};
+use crate::ui;
 use chrono::{DateTime, Utc};
 use deadpool_postgres::Pool;
 use serde::Serialize;
@@ -30,6 +31,8 @@ pub type Res<T> = Result<T, CircError>;
 pub struct Loan {
     pub barcode: String,
     pub title: String,
+    /// 題名的語言（BCP 47），與網頁上的標記相同
+    pub lang: Option<String>,
     pub due_at: DateTime<Utc>,
     pub renewed: i16,
 }
@@ -37,6 +40,7 @@ pub struct Loan {
 pub struct Returned {
     pub barcode: String,
     pub title: String,
+    pub lang: Option<String>,
     pub overdue: bool,
     /// 該送回的分館
     pub home_branch: String,
@@ -75,7 +79,7 @@ pub async fn checkout(pool: &Pool, by: &By, card: &str, barcode: &str) -> Res<Lo
         return Err(Denied("借書證已過期"));
     }
     let s = tx.prepare_cached(
-        "SELECT i.id, i.status, r.title, l.loan_days, i.record_id FROM item i JOIN record r ON r.id = i.record_id
+        "SELECT i.id, i.status, r.title, l.loan_days, i.record_id, r.lang FROM item i JOIN record r ON r.id = i.record_id
          LEFT JOIN loan_rule l ON l.type_id = $2 AND l.kind = i.kind WHERE i.barcode = $1 FOR NO KEY UPDATE OF i").await?;
     let i = tx.query_opt(&s, &[&barcode, &ptype]).await?.ok_or(NotFound("查無此條碼"))?;
     match i.get::<_, i16>(1) {
@@ -102,7 +106,7 @@ pub async fn checkout(pool: &Pool, by: &By, card: &str, barcode: &str) -> Res<Lo
     hold::on_checkout(&tx, patron, i.get(0), i.get(4)).await?;
     auth::log(&tx, by, "checkout", barcode, "").await?;
     tx.commit().await?;
-    Ok(Loan { barcode: barcode.into(), title: i.get(2), due_at: l.get(0), renewed: 0 })
+    Ok(Loan { barcode: barcode.into(), title: i.get(2), lang: ui::lang(i.get(5), i.get(2)), due_at: l.get(0), renewed: 0 })
 }
 
 /// 還書，也用來掃描調撥到館或從預約架取下的資料
@@ -110,7 +114,7 @@ pub async fn checkin(pool: &Pool, by: &By, barcode: &str) -> Res<Returned> {
     let mut c = pool.get().await?;
     let tx = c.transaction().await?;
     let s = tx.prepare_cached(
-        "SELECT i.id, r.title, b.name, i.record_id, i.kind, i.status, EXISTS (SELECT 1 FROM hold h WHERE h.record_id = i.record_id), i.branch_id
+        "SELECT i.id, r.title, b.name, i.record_id, i.kind, i.status, EXISTS (SELECT 1 FROM hold h WHERE h.record_id = i.record_id), i.branch_id, r.lang
          FROM item i JOIN record r ON r.id = i.record_id JOIN branch b ON b.id = i.branch_id WHERE i.barcode = $1 FOR NO KEY UPDATE OF i").await?;
     let i = tx.query_opt(&s, &[&barcode]).await?.ok_or(NotFound("查無此條碼"))?;
     let item: i64 = i.get(0);
@@ -132,7 +136,7 @@ pub async fn checkin(pool: &Pool, by: &By, barcode: &str) -> Res<Returned> {
     }
     auth::log(&tx, by, "checkin", barcode, "").await?;
     tx.commit().await?;
-    Ok(Returned { barcode: barcode.into(), title: i.get(1), home_branch: i.get(2), overdue, fine, next })
+    Ok(Returned { barcode: barcode.into(), title: i.get(1), lang: ui::lang(i.get(8), i.get(1)), home_branch: i.get(2), overdue, fine, next })
 }
 
 /// 讀者弄丟借出的資料：結束借閱、館藏改為遺失，並收取賠償
@@ -162,7 +166,7 @@ pub async fn renew(pool: &Pool, by: &By, barcode: &str, own: Option<i64>) -> Res
     let s = tx.prepare_cached(
         "SELECT l.item_id, l.renewed, l.due_at < now(), r.title, u.loan_days, u.max_renew,
                 p.blocked OR p.expires < (now() AT TIME ZONE 'Asia/Taipei')::date,
-                EXISTS (SELECT 1 FROM hold h WHERE h.record_id = i.record_id AND h.status = 0 AND (h.want_item IS NULL OR h.want_item = i.id))
+                EXISTS (SELECT 1 FROM hold h WHERE h.record_id = i.record_id AND h.status = 0 AND (h.want_item IS NULL OR h.want_item = i.id)), r.lang
          FROM item i JOIN loan l ON l.item_id = i.id JOIN patron p ON p.id = l.patron_id JOIN record r ON r.id = i.record_id
          LEFT JOIN loan_rule u ON u.type_id = p.type_id AND u.kind = i.kind WHERE i.barcode = $1 AND ($2::bigint IS NULL OR l.patron_id = $2) FOR UPDATE OF l").await?;
     let r = tx.query_opt(&s, &[&barcode, &own]).await?.ok_or(NotFound("此資料目前沒有借出紀錄"))?;
@@ -183,7 +187,7 @@ pub async fn renew(pool: &Pool, by: &By, barcode: &str, own: Option<i64>) -> Res
     let l = tx.query_one(&s, &[&days, &r.get::<_, i64>(0)]).await?;
     auth::log(&tx, by, "renew", barcode, "").await?;
     tx.commit().await?;
-    Ok(Loan { barcode: barcode.into(), title: r.get(3), due_at: l.get(0), renewed: l.get(1) })
+    Ok(Loan { barcode: barcode.into(), title: r.get(3), lang: ui::lang(r.get(8), r.get(3)), due_at: l.get(0), renewed: l.get(1) })
 }
 
 #[derive(Debug, Serialize)]
@@ -221,10 +225,10 @@ pub async fn patron(pool: &Pool, by: &By, card: &str) -> Res<Patron> {
     let p = c.query_opt(&s, &[&card]).await?.ok_or(NotFound("查無此借書證"))?;
     auth::log(&c, by, "patron_view", card, "").await?;
     let s = c.prepare_cached(
-        "SELECT i.barcode, r.title, l.due_at, l.renewed FROM loan l JOIN item i ON i.id = l.item_id JOIN record r ON r.id = i.record_id
+        "SELECT i.barcode, r.title, l.due_at, l.renewed, r.lang FROM loan l JOIN item i ON i.id = l.item_id JOIN record r ON r.id = i.record_id
          WHERE l.patron_id = $1 ORDER BY l.due_at").await?;
     let loans = c.query(&s, &[&p.get::<_, i64>(0)]).await?;
-    let loans = loans.iter().map(|l| Loan { barcode: l.get(0), title: l.get(1), due_at: l.get(2), renewed: l.get(3) }).collect();
+    let loans = loans.iter().map(|l| Loan { barcode: l.get(0), title: l.get(1), lang: ui::lang(l.get(4), l.get(1)), due_at: l.get(2), renewed: l.get(3) }).collect();
     Ok(Patron { card_no: card.into(), name: p.get(1), kind: p.get(2), max_loans: p.get(3), blocked: p.get(4), expired: p.get(5), loans })
 }
 

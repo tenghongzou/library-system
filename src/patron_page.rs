@@ -1,12 +1,12 @@
 //! 館員頁面：讀者、費用、預約架、借閱規則與自助機。
 use crate::{
-    auth::{self, By, Me}, catalog_page::user_error, circ::{self, CircError}, hold, marc::{KINDS, kind_name}, patron::{self, FEE_KINDS, Profile},
-    staff::{User, branches, notice, page}, ui, web::{App, Fail, S, comma, encode},
+    auth::{self, By, Me}, catalog_page::user_error, circ::{self, CircError}, hold, index::Params, reader_page::hold_fields, marc::{KINDS, kind_name}, patron::{self, FEE_KINDS, Profile},
+    staff::{User, branches, notice, page}, ui, web::{App, Fail, S, comma, encode, find},
 };
 use axum::{Extension, Form, extract::{Path, Query, State}, http::StatusCode, response::{IntoResponse, Redirect, Response}};
 use maud::{Markup, html};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 type Msg<'a> = Option<Result<&'a str, &'a str>>;
 type Raw = Form<Vec<(String, String)>>;
@@ -87,9 +87,9 @@ async fn show(a: &App, me: &Me, id: i64, msg: Msg<'_>, typed: Option<&Profile>) 
     let p = Profile { card: r.get(0), name: r.get(1), kind: r.get(2), expires: r.get(3), email: r.get(4), blocked: r.get(5) };
     // 看得到借了什麼，所以要留下是誰查閱的
     auth::log(&c, &me.by, "patron_view", &p.card, "").await?;
-    let loans = c.query("SELECT i.barcode, r.title, to_char(l.due_at AT TIME ZONE 'Asia/Taipei', 'YYYY-MM-DD'), l.due_at < now(), l.renewed FROM loan l JOIN item i ON i.id = l.item_id JOIN record r ON r.id = i.record_id WHERE l.patron_id = $1 ORDER BY l.due_at", &[&id]).await?;
-    let holds = c.query("SELECT h.id, r.title, h.status, b.name, to_char(h.ready_until AT TIME ZONE 'Asia/Taipei', 'YYYY-MM-DD') FROM hold h JOIN record r ON r.id = h.record_id JOIN branch b ON b.id = h.branch_id WHERE h.patron_id = $1 ORDER BY h.id", &[&id]).await?;
-    let fees = c.query("SELECT f.kind, f.amount, f.balance, f.note, r.title, to_char(f.created_at AT TIME ZONE 'Asia/Taipei', 'YYYY-MM-DD') FROM fee f LEFT JOIN item i ON i.id = f.item_id LEFT JOIN record r ON r.id = i.record_id WHERE f.patron_id = $1 ORDER BY f.balance > 0 DESC, f.id DESC LIMIT 30", &[&id]).await?;
+    let loans = c.query("SELECT i.barcode, r.title, to_char(l.due_at AT TIME ZONE 'Asia/Taipei', 'YYYY-MM-DD'), l.due_at < now(), l.renewed, r.lang FROM loan l JOIN item i ON i.id = l.item_id JOIN record r ON r.id = i.record_id WHERE l.patron_id = $1 ORDER BY l.due_at", &[&id]).await?;
+    let holds = c.query("SELECT h.id, r.title, h.status, b.name, to_char(h.ready_until AT TIME ZONE 'Asia/Taipei', 'YYYY-MM-DD'), r.lang FROM hold h JOIN record r ON r.id = h.record_id JOIN branch b ON b.id = h.branch_id WHERE h.patron_id = $1 ORDER BY h.id", &[&id]).await?;
+    let fees = c.query("SELECT f.kind, f.amount, f.balance, f.note, r.title, to_char(f.created_at AT TIME ZONE 'Asia/Taipei', 'YYYY-MM-DD'), r.lang FROM fee f LEFT JOIN item i ON i.id = f.item_id LEFT JOIN record r ON r.id = i.record_id WHERE f.patron_id = $1 ORDER BY f.balance > 0 DESC, f.id DESC LIMIT 30", &[&id]).await?;
     let owed = patron::owed(&c, id).await?;
     drop(c);
     let act = |s: &str| format!("/patrons/{id}/{s}");
@@ -107,7 +107,7 @@ async fn show(a: &App, me: &Me, id: i64, msg: Msg<'_>, typed: Option<&Profile>) 
         @if !loans.is_empty() { table.stack {
             thead { tr { th { "題名" } th { "條碼" } th { "到期日" } th { "已續借" } th { "操作" } } }
             tbody { @for l in &loans { @let (code, title): (String, String) = (l.get(0), l.get(1)); tr {
-                th scope="row" dir="auto" { (title) } td.id data-l="條碼" { (code) }
+                th scope="row" { (ui::title(l.get(5), &title)) } td.id data-l="條碼" { (code) }
                 td.time data-l="到期" { @if l.get(3) { (ui::warn(format!("{} 逾期", l.get::<_, String>(2)))) } @else { (l.get::<_, String>(2)) } } td data-l="已續借" { (l.get::<_, i16>(4)) " 次" }
                 td { div.inline {
                     @if l.get(3) { small { "逾期不能續借" } } @else { form method="post" action=(act("renew")) { input type="hidden" name="barcode" value=(code); button.plain aria-label=(format!("續借「{title}」")) { "續借" } } }
@@ -117,14 +117,10 @@ async fn show(a: &App, me: &Me, id: i64, msg: Msg<'_>, typed: Option<&Profile>) 
         } }
         h2 { "預約 " (holds.len()) " 筆" }
         @if !holds.is_empty() { table.stack { thead { tr { th { "題名" } th { "取書館" } th { "狀態" } th { "操作" } } } tbody { @for h in &holds { @let title: String = h.get(1); tr {
-            th scope="row" dir="auto" { (title) } td data-l="取書館" { (h.get::<_, String>(3)) } td { @match h.get::<_, i16>(2) { 2 => { (ui::ok(format!("可取書，保留到 {}", h.get::<_, String>(4)))) } 1 => { (ui::plain("truck", "調撥中")) } _ => { (ui::plain("clock", "等候中")) } } }
+            th scope="row" { (ui::title(h.get(5), &title)) } td data-l="取書館" { (h.get::<_, String>(3)) } td { @match h.get::<_, i16>(2) { 2 => { (ui::ok(format!("可取書，保留到 {}", h.get::<_, String>(4)))) } 1 => { (ui::plain("truck", "調撥中")) } _ => { (ui::plain("clock", "等候中")) } } }
             td { a href=(format!("{}?hold={}", act("unhold"), h.get::<_, i64>(0))) aria-label=(format!("取消預約「{title}」")) { "取消預約…" } }
         } } } } }
-        details { summary { "代讀者預約" } form.narrow method="post" action=(act("hold")) {
-            label for="hc" { "館藏條碼" } input #hc name="barcode" maxlength="40" autocapitalize="none"; label for="record" { "或書目編號（公開頁網址最後的數字）" } input #record name="record" inputmode="numeric";
-            label for="hb" { "取書館" } select #hb name="branch" { @for (b, n) in branches(a).await? { option value=(b) selected[Some(b) == me.by.branch] { (n) } } }
-            button { "預約" }
-        } }
+        (hold_search(id, ""))
         h2 { "費用" }
         @if owed > 0 {
             form.filter method="post" action=(act("settle")) {
@@ -138,7 +134,7 @@ async fn show(a: &App, me: &Me, id: i64, msg: Msg<'_>, typed: Option<&Profile>) 
         }
         @if !fees.is_empty() { div.scroll { table {
             thead { tr { th { "日期" } th { "項目" } th.n { "金額" } th.n { "未繳" } } }
-            tbody { @for f in &fees { tr { td.time { (f.get::<_, String>(5)) } td { (FEE_KINDS[f.get::<_, i16>(0) as usize]) @if let Some(t) = f.get::<_, Option<String>>(4) { "，" (t) } @if !f.get::<_, String>(3).is_empty() { "，" (f.get::<_, String>(3)) } } td.n { (comma(f.get::<_, i32>(1) as i64)) } td.n { (comma(f.get::<_, i32>(2) as i64)) } } } }
+            tbody { @for f in &fees { tr { td.time { (f.get::<_, String>(5)) } td { (FEE_KINDS[f.get::<_, i16>(0) as usize]) @if let Some(t) = f.get::<_, Option<&str>>(4) { "，" (ui::title(f.get(6), t)) } @if !f.get::<_, String>(3).is_empty() { "，" (f.get::<_, String>(3)) } } td.n { (comma(f.get::<_, i32>(1) as i64)) } td.n { (comma(f.get::<_, i32>(2) as i64)) } } } }
         } } } @else { p.mut { "沒有費用紀錄。" } }
         details { summary { "加收其他費用" } form.narrow method="post" action=(act("fee")) {
             label for="fa" { "金額" } input #fa name="amount" inputmode="numeric" required; label for="fn" { "原因" } input #fn name="note" required maxlength="200"; button { "加收" }
@@ -152,25 +148,29 @@ async fn show(a: &App, me: &Me, id: i64, msg: Msg<'_>, typed: Option<&Profile>) 
 }
 
 /// 登記遺失與取消預約會立即生效、無法復原，先列出內容請館員確認
-pub async fn ask(State(a): S, Extension(me): User, Path((id, what)): Path<(i64, String)>, Query(f): Query<Act>) -> Result<Markup, Fail> {
+pub async fn ask(State(a): S, Extension(me): User, Path((id, what)): Path<(i64, String)>, Query(f): Query<Act>) -> Result<Response, Fail> {
+    if what == "hold" {
+        return hold_page(&a, &me, id, &f, None).await;
+    }
+    let text = |r: &tokio_postgres::Row, i: usize| html! { (r.get::<_, String>(i)) };
     let c = a.pool.get().await?;
     let back = format!("/patrons/{id}");
     let gone = || Fail(StatusCode::NOT_FOUND, "這筆資料已經處理過，或不屬於這位讀者".into());
     let (title, facts, effect, form) = match what.as_str() {
         "lost" => {
-            let r = c.query_opt("SELECT r.title, i.barcode, p.name, to_char(l.due_at AT TIME ZONE 'Asia/Taipei', 'YYYY-MM-DD') FROM loan l JOIN item i ON i.id = l.item_id JOIN record r ON r.id = i.record_id JOIN patron p ON p.id = l.patron_id WHERE l.patron_id = $1 AND i.barcode = $2", &[&id, &f.barcode]).await?.ok_or_else(gone)?;
-            ("登記遺失", vec![("題名", r.get(0)), ("條碼", r.get(1)), ("讀者", r.get(2)), ("到期日", r.get(3))], "會立即結束這筆借閱、把館藏改為遺失，並把賠償金額記到讀者名下。", html! {
+            let r = c.query_opt("SELECT r.title, i.barcode, p.name, to_char(l.due_at AT TIME ZONE 'Asia/Taipei', 'YYYY-MM-DD'), r.lang FROM loan l JOIN item i ON i.id = l.item_id JOIN record r ON r.id = i.record_id JOIN patron p ON p.id = l.patron_id WHERE l.patron_id = $1 AND i.barcode = $2", &[&id, &f.barcode]).await?.ok_or_else(gone)?;
+            ("登記遺失", vec![("題名", ui::title(r.get(4), r.get(0))), ("條碼", text(&r, 1)), ("讀者", text(&r, 2)), ("到期日", text(&r, 3))], "會立即結束這筆借閱、把館藏改為遺失，並把賠償金額記到讀者名下。", html! {
                 input type="hidden" name="barcode" value=(f.barcode); label for="amount" { "賠償金額（元，不收費填 0）" } input #amount name="amount" inputmode="numeric" required maxlength="7";
                 button.danger { "確認登記遺失" }
             })
         }
         "unhold" => {
-            let r = c.query_opt("SELECT r.title, b.name, p.name FROM hold h JOIN record r ON r.id = h.record_id JOIN branch b ON b.id = h.branch_id JOIN patron p ON p.id = h.patron_id WHERE h.id = $1 AND h.patron_id = $2", &[&f.hold, &id]).await?.ok_or_else(gone)?;
-            ("取消預約", vec![("題名", r.get(0)), ("取書館", r.get(1)), ("讀者", r.get(2))], "取消後會失去目前的順位，再預約要重新排隊。", html! { input type="hidden" name="hold" value=(f.hold); button.danger { "確認取消預約" } })
+            let r = c.query_opt("SELECT r.title, b.name, p.name, r.lang FROM hold h JOIN record r ON r.id = h.record_id JOIN branch b ON b.id = h.branch_id JOIN patron p ON p.id = h.patron_id WHERE h.id = $1 AND h.patron_id = $2", &[&f.hold, &id]).await?.ok_or_else(gone)?;
+            ("取消預約", vec![("題名", ui::title(r.get(3), r.get(0))), ("取書館", text(&r, 1)), ("讀者", text(&r, 2))], "取消後會失去目前的順位，再預約要重新排隊。", html! { input type="hidden" name="hold" value=(f.hold); button.danger { "確認取消預約" } })
         }
         _ => return Err(Fail(StatusCode::NOT_FOUND, "沒有這項操作".into())),
     };
-    Ok(page(&me, title, ui::confirm(title, &back, &facts, effect, html! { form.narrow method="post" action=(format!("{back}/{what}")) { (form) } })))
+    Ok(page(&me, title, ui::confirm(title, &back, &facts, effect, html! { form.narrow method="post" action=(format!("{back}/{what}")) { (form) } })).into_response())
 }
 
 #[derive(Deserialize)]
@@ -205,9 +205,12 @@ pub struct Act {
     amount: String,
     note: String,
     waive: String,
-    record: String,
+    /// 要預約的書目與指定的那件（0 表示不指定）
+    record: Option<i64>,
+    item: i64,
     branch: i16,
     hold: i64,
+    q: String,
 }
 /// 對讀者的各種操作。處理失敗時回到同一頁並顯示原因
 pub async fn act(State(a): S, Extension(me): User, Path((id, what)): Path<(i64, String)>, Form(f): Form<Act>) -> Result<Response, Fail> {
@@ -219,13 +222,7 @@ pub async fn act(State(a): S, Extension(me): User, Path((id, what)): Path<(i64, 
             "lost" => circ::lost(p, by, f.barcode.trim(), amount()?).await,
             "settle" => patron::settle(p, by, id, amount()?, (f.waive == "1").then_some(f.note.as_str())).await.map(drop),
             "fee" => patron::add_fee(p, by, id, amount()?, &f.note).await,
-            "hold" => {
-                let record = match f.barcode.trim() {
-                    "" => f.record.trim().parse().map_err(|_| CircError::Denied("請填館藏條碼，或數字的書目編號"))?,
-                    b => p.get().await?.query_opt("SELECT record_id FROM item WHERE barcode = $1", &[&b]).await?.ok_or(CircError::NotFound("查無此條碼"))?.get(0),
-                };
-                hold::place(p, by, id, record, None, f.branch).await.map(drop)
-            }
+            "hold" => hold::place(p, by, id, f.record.ok_or(CircError::Denied("請先選擇要預約的書目"))?, Some(f.item).filter(|i| *i > 0), f.branch).await.map(drop),
             "unhold" => hold::cancel(p, by, f.hold, Some(id)).await,
             _ => Err(CircError::NotFound("沒有這項操作")),
         }
@@ -237,9 +234,68 @@ pub async fn act(State(a): S, Extension(me): User, Path((id, what)): Path<(i64, 
             p { "離開此頁後就無法再看到。請當面交給讀者，首次登入時必須更改。" } p { a href=(format!("/patrons/{id}")) { "回讀者資料" } }
         }).into_response());
     }
+    // 預約不成時留在同一筆書目，可以改選冊次或取書館
+    let r = match r {
+        Err(e) if what == "hold" => {
+            let mut page = hold_page(&a, &me, id, &f, Some(&user_error(e)?)).await?;
+            *page.status_mut() = StatusCode::CONFLICT;
+            return Ok(page);
+        }
+        r => r,
+    };
     let done = match what.as_str() { "settle" if f.waive == "1" => "waive", "settle" => "pay", w => w };
     let n = amount().unwrap_or(0);
     finish(&a, &me, id, r, &format!("{done}&n={n}"), None).await
+}
+
+fn hold_search(id: i64, q: &str) -> Markup {
+    html! { form.search action=(format!("/patrons/{id}/hold")) role="search" { label for="hq" { "替這位讀者預約：書名、作者、ISBN，或刷館藏條碼" } div.row { input #hq type="search" name="q" value=(q) maxlength="200" required autocapitalize="none"; button.ghost { "找書" } } } }
+}
+
+/// 代讀者預約：先找書，再選取書館與冊次
+async fn hold_page(a: &Arc<App>, me: &Me, id: i64, f: &Act, error: Option<&str>) -> Result<Response, Fail> {
+    let c = a.pool.get().await?;
+    let p = c.query_opt("SELECT name, card_no, type_id FROM patron WHERE id = $1", &[&id]).await?.ok_or(Fail(StatusCode::NOT_FOUND, "查無此讀者".into()))?;
+    let (name, kind): (String, i16) = (p.get(0), p.get(2));
+    let head = html! { p { a href=(format!("/patrons/{id}")) { "回「" (name) "」" } } };
+    let who = html! { p.meta { "讀者：" (name) "（" (p.get::<_, String>(1)) "）" } };
+    if let Some(record) = f.record {
+        drop(c);
+        let h = hold_fields(a, record, if f.branch > 0 { f.branch } else { me.by.branch.unwrap_or(0) }, f.item).await?;
+        return Ok(page(me, "代讀者預約", html! {
+            (head) h1 { "預約「" (h.title) "」" } (who) (h.about) (notice(error.map(Err)))
+            form.narrow method="post" action=(format!("/patrons/{id}/hold")) { (h.inputs) button { "替「" (name) "」預約" } }
+            p { a href=(format!("/patrons/{id}/hold?q={}", encode(&f.q))) { "重新找書" } }
+        }).into_response());
+    }
+    let q = f.q.trim();
+    let pick = |record: i64, item: i64| format!("/patrons/{id}/hold?record={record}&item={item}&q={}", encode(q));
+    if !q.is_empty() && let Some(r) = c.query_opt("SELECT record_id, id FROM item WHERE barcode = $1 AND status <> 4", &[&q]).await? {
+        return Ok(Redirect::to(&pick(r.get(0), r.get(1))).into_response());
+    }
+    drop(c);
+    let (total, hits) = if q.is_empty() { (0, vec![]) } else { let (f, h) = find(a, &Params { q: q.into(), ..Default::default() }).await?; (f.total as usize, h) };
+    let c = a.pool.get().await?;
+    // 書目編號不在搜尋索引裡，找不到書名時才當作編號
+    if hits.is_empty() && let Ok(n) = q.parse::<i64>() && c.query_opt("SELECT 1 FROM record WHERE id = $1 AND NOT deleted", &[&n]).await?.is_some() {
+        return Ok(Redirect::to(&pick(n, 0)).into_response());
+    }
+    // 先標出這類讀者借不到的，不要等選完才被拒絕
+    let ids: Vec<i64> = hits.iter().map(|h| h.id).collect();
+    let can: Vec<i64> = c.query(&format!("SELECT x FROM unnest($1::bigint[]) x WHERE {}", hold::obtainable("x", "$2", "NULL::bigint")), &[&ids, &kind]).await?.iter().map(|r| r.get(0)).collect();
+    drop(c);
+    Ok(page(me, "代讀者預約", html! {
+        (head) h1 { "代讀者預約" } (who) (hold_search(id, q))
+        @if q.is_empty() {} @else if hits.is_empty() { p { "找不到「" (q) "」。可以減少字詞，或換一種寫法再試。" } } @else {
+            h2 { "共 " (comma(total as i64)) " 筆" @if total > hits.len() { "，列出前 " (hits.len()) " 筆" } }
+            ul.plainlist { @for h in &hits { @let title = ui::title(h.lang.as_deref(), &h.title); li {
+                @if can.contains(&h.id) { a.title href=(pick(h.id, 0)) { (title) } } @else { span.title { (title) } }
+                p.meta { (ui::kind_tag(h.kind_no)) @if let Some(c) = &h.creator { " · " (c) } @if let Some(y) = h.year { " · " (y) } }
+                p.stock { @if !can.contains(&h.id) { (ui::plain("ban", "這類讀者不能外借")) } @else if let Some(b) = &h.branch { (ui::ok(format!("在架：{b}"))) } @else { (ui::plain("clock", "目前無在架館藏")) } }
+            } } }
+            @if total > hits.len() { p { "沒看到要找的書，請多輸入幾個字，例如加上作者。" } }
+        }
+    }).into_response())
 }
 
 const LISTS: [(i16, &str); 3] = [(3, "預約已取消，從預約架取下"), (2, "等讀者來取"), (1, "從別館送來途中")];
@@ -250,7 +306,7 @@ pub async fn holds(State(a): S, Extension(me): User) -> Result<Markup, Fail> {
     let b = me.by.branch.unwrap_or(0);
     // 還在架上、可以滿足等候中預約的館藏。每件只列一次
     let pull = c.query(
-        "SELECT DISTINCT ON (x.id) x.id, x.barcode, coalesce(x.call_no, r.class_no, ''), r.title, pb.name FROM (SELECT * FROM hold WHERE status = 0 ORDER BY id LIMIT 2000) h JOIN record r ON r.id = h.record_id JOIN branch pb ON pb.id = h.branch_id JOIN patron p ON p.id = h.patron_id
+        "SELECT DISTINCT ON (x.id) x.id, x.barcode, coalesce(x.call_no, r.class_no, ''), r.title, pb.name, r.lang FROM (SELECT * FROM hold WHERE status = 0 ORDER BY id LIMIT 2000) h JOIN record r ON r.id = h.record_id JOIN branch pb ON pb.id = h.branch_id JOIN patron p ON p.id = h.patron_id
          JOIN LATERAL (SELECT i.* FROM item i JOIN loan_rule u ON u.kind = i.kind AND u.type_id = p.type_id WHERE i.record_id = h.record_id AND i.status = 0 AND (h.want_item IS NULL OR h.want_item = i.id)
            AND NOT EXISTS (SELECT 1 FROM loan l WHERE l.item_id = i.id) AND NOT EXISTS (SELECT 1 FROM hold o WHERE o.item_id = i.id) ORDER BY i.branch_id = h.branch_id DESC, i.id LIMIT 1) x ON true
          WHERE x.branch_id = $1 ORDER BY x.id, h.id LIMIT 200", &[&b]).await?;
@@ -258,10 +314,10 @@ pub async fn holds(State(a): S, Extension(me): User) -> Result<Markup, Fail> {
     let mut pull = pull;
     pull.sort_by_cached_key(|r| r.get::<_, String>(2));
     let shelf = c.query(
-        "SELECT h.status, i.barcode, r.title, p.name, p.card_no, to_char(h.ready_until AT TIME ZONE 'Asia/Taipei', 'YYYY-MM-DD') FROM hold h JOIN item i ON i.id = h.item_id JOIN record r ON r.id = h.record_id LEFT JOIN patron p ON p.id = h.patron_id
+        "SELECT h.status, i.barcode, r.title, p.name, p.card_no, to_char(h.ready_until AT TIME ZONE 'Asia/Taipei', 'YYYY-MM-DD'), r.lang FROM hold h JOIN item i ON i.id = h.item_id JOIN record r ON r.id = h.record_id LEFT JOIN patron p ON p.id = h.patron_id
          WHERE h.branch_id = $1 AND h.status > 0 ORDER BY h.ready_until, h.id LIMIT 500", &[&b]).await?;
     let table = |status: i16| html! { div.scroll { table { thead { tr { th { "條碼" } th { "題名" } @if status != 3 { th { "讀者" } } @if status == 2 { th { "期限" } } } } tbody { @for r in shelf.iter().filter(|r| r.get::<_, i16>(0) == status) { tr {
-        td.id { (r.get::<_, String>(1)) } td { (r.get::<_, String>(2)) }
+        td.id { (r.get::<_, String>(1)) } td { (ui::title(r.get(6), r.get(2))) }
         @if status != 3 { td { (r.get::<_, Option<String>>(3).unwrap_or_default()) " " small { (r.get::<_, Option<String>>(4).unwrap_or_default()) } } }
         @if status == 2 { td.time { "保留到 " (r.get::<_, String>(5)) } }
     } } } } } };
@@ -272,7 +328,7 @@ pub async fn holds(State(a): S, Extension(me): User) -> Result<Markup, Fail> {
         p.noprint { a.button href="/desk" { "到借還書掃描" } }
         @if !pull.is_empty() {
             h2 { "從書架取下 " (pull.len()) " 件" }
-            div.scroll { table { thead { tr { th { "索書號" } th { "條碼" } th { "題名" } th { "取書館" } } } tbody { @for r in &pull { tr { td { span.call { (r.get::<_, String>(2)) } } td.id { (r.get::<_, String>(1)) } td { (r.get::<_, String>(3)) } td { (r.get::<_, String>(4)) } } } } } }
+            div.scroll { table { thead { tr { th { "索書號" } th { "條碼" } th { "題名" } th { "取書館" } } } tbody { @for r in &pull { tr { td { span.call { (r.get::<_, String>(2)) } } td.id { (r.get::<_, String>(1)) } td { (ui::title(r.get(5), r.get(3))) } td { (r.get::<_, String>(4)) } } } } } }
         }
         @for (s, what) in LISTS { @if n(s) > 0 { h2 { (what) " " (n(s)) " 件" } (table(s)) } }
         @let none: Vec<_> = pull.is_empty().then_some("從書架取下").into_iter().chain(LISTS.iter().filter(|l| n(l.0) == 0).map(|l| l.1)).collect();

@@ -517,7 +517,7 @@ mod tests {
         // 條碼、帳號都不存在，因此通過權限檢查的請求不會真的改到資料
         let routes = [
             ("GET", "/desk", CIRC, ""), ("POST", "/api/circ/checkout", CIRC, r#"{"card":"-","barcode":"-"}"#), ("POST", "/api/circ/checkin", CIRC, r#"{"barcode":"-"}"#),
-            ("POST", "/api/circ/renew", CIRC, r#"{"barcode":"-"}"#), ("GET", "/api/circ/patrons/-", CIRC, ""), ("GET", "/api/circ/cards/-", CIRC, ""), ("GET", "/patrons/1/lost?barcode=-", CIRC, ""), ("GET", "/patrons/1/unhold?hold=9", CIRC, ""),
+            ("POST", "/api/circ/renew", CIRC, r#"{"barcode":"-"}"#), ("GET", "/api/circ/patrons/-", CIRC, ""), ("GET", "/api/circ/cards/-", CIRC, ""), ("GET", "/patrons/1/lost?barcode=-", CIRC, ""), ("GET", "/patrons/1/unhold?hold=9", CIRC, ""), ("GET", "/patrons/1/hold?q=a", CIRC, ""), ("GET", "/patrons/1/hold?record=1", CIRC, ""), ("POST", "/patrons/1/hold", CIRC, "record=9"),
             ("GET", "/staff", ADMIN, ""), ("POST", "/staff", ADMIN, "username=!"), ("GET", "/staff/999", ADMIN, ""), ("POST", "/staff/999", ADMIN, "name=x&branch=1"), ("POST", "/staff/999/reset", ADMIN, ""),
             ("GET", "/audit", AUDIT, ""),
             ("GET", "/patrons", CIRC, ""), ("GET", "/patrons/new", CIRC, ""), ("POST", "/patrons/new", CIRC, "card="), ("GET", "/patrons/1", CIRC, ""), ("POST", "/patrons/1", CIRC, "card="), ("POST", "/patrons/1/settle", CIRC, "amount=x"), ("POST", "/patrons/999/reset", CIRC, ""), ("GET", "/holds", CIRC, ""),

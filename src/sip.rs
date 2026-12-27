@@ -292,7 +292,7 @@ async fn handle(pool: &Pool, t: &Terminal, m: &Msg<'_>) -> Option<String> {
 /// 這位讀者目前借著的這一件
 async fn mine(pool: &Pool, card: &str, barcode: &str) -> Result<Option<circ::Loan>, CircError> {
     let r = pool.get().await?.query_opt("SELECT r.title, l.due_at, l.renewed FROM loan l JOIN item i ON i.id = l.item_id JOIN record r ON r.id = i.record_id JOIN patron p ON p.id = l.patron_id WHERE i.barcode = $1 AND p.card_no = $2", &[&barcode, &card]).await?;
-    Ok(r.map(|r| circ::Loan { barcode: barcode.into(), title: r.get(0), due_at: r.get(1), renewed: r.get(2) }))
+    Ok(r.map(|r| circ::Loan { barcode: barcode.into(), title: r.get(0), lang: None, due_at: r.get(1), renewed: r.get(2) }))
 }
 
 async fn login(pool: &Pool, m: &Msg<'_>, peer: SocketAddr) -> Result<Option<Terminal>> {

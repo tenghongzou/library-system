@@ -357,7 +357,7 @@ pub struct Hit {
     items: i64,
     available: bool,
     /// 其中一個有在架館藏的館
-    branch: Option<String>,
+    pub branch: Option<String>,
     #[serde(skip)]
     pub kind_no: i16,
     #[serde(skip)]
